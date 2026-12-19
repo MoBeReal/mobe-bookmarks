@@ -1,0 +1,66 @@
+# Builds and tests the app on Windows for every push. When a version tag such
+# as v0.9.1 is pushed, it also publishes a GitHub release with a zip of the app
+# and its browser helper attached.
+
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write # needed to publish releases
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release
+
+      # Builds both programs: the app and the helper the browser extension talks to.
+      - name: Build
+        run: cargo build --release
+
+      - name: Check that the tag matches the version in Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$version" -ne "${{ github.ref_name }}") {
+            throw "Tag ${{ github.ref_name }} does not match version $version in Cargo.toml"
+          }
+
+      # The two programs must stay side by side: "Connect browsers" looks for the
+      # helper next to the app.
+      - name: Make the zip
+        shell: pwsh
+        run: |
+          $name = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "dev" }
+          $dir = "MoBeBookmarks-$name-windows-x64"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item target/release/mobe-bookmarks.exe, target/release/mobe-bookmarks-host.exe, README.md $dir
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+
+      # Every build's zip can be downloaded from the run's page for 30 days.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MoBeBookmarks-windows-x64
+          path: MoBeBookmarks-*-windows-x64.zip
+          retention-days: 30
+
+      - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: MoBeBookmarks-${{ github.ref_name }}-windows-x64.zip
+          generate_release_notes: true

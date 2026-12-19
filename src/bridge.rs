@@ -1,0 +1,427 @@
+//! What the browser extension can ask for, answered by the helper program
+//! (`mobe-bookmarks-host`), which the browser starts through "native messaging".
+//!
+//! Each message is JSON preceded by its length (4 bytes, in the computer's byte order).
+//! Requests look like `{"cmd": "info", "url": "https://…"}`; answers always have `"ok"`.
+
+use std::io::{self, Read, Write};
+use std::time::Duration;
+
+use eframe::egui::Color32;
+use serde_json::{Value, json};
+
+use crate::db::{self, BookmarkInput, Db, Id, Library, ReadState};
+use crate::theme;
+
+/// The browser never sends more than 4 GB, but a sane limit protects against garbage.
+const MAX_MESSAGE: usize = 8 * 1024 * 1024;
+
+/// Setting the app watches to say "Saved from your browser: …".
+pub const LAST_SAVED_SETTING: &str = "browser_saved";
+/// Folder chosen the last time something was saved from the browser.
+const LAST_FOLDER_SETTING: &str = "browser_folder";
+
+/// Reads one message. `Ok(None)` when the browser closed the connection.
+pub fn read_message(input: &mut impl Read) -> io::Result<Option<Value>> {
+    let mut len = [0u8; 4];
+    match input.read_exact(&mut len) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_ne_bytes(len) as usize;
+    if len > MAX_MESSAGE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "message too large"));
+    }
+    let mut buf = vec![0u8; len];
+    input.read_exact(&mut buf)?;
+    serde_json::from_slice(&buf).map(Some).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+pub fn write_message(output: &mut impl Write, message: &Value) -> io::Result<()> {
+    let bytes = serde_json::to_vec(message)?;
+    output.write_all(&(bytes.len() as u32).to_ne_bytes())?;
+    output.write_all(&bytes)?;
+    output.flush()
+}
+
+/// Answers messages until the browser closes the connection.
+pub fn serve(db: &mut Result<Db, String>, input: &mut impl Read, output: &mut impl Write) -> io::Result<()> {
+    while let Some(request) = read_message(input)? {
+        let answer = match db {
+            Ok(db) => handle(db, &request),
+            Err(e) => error(e.clone()),
+        };
+        write_message(output, &answer)?;
+    }
+    Ok(())
+}
+
+fn error(message: impl Into<String>) -> Value {
+    json!({ "ok": false, "error": message.into() })
+}
+
+/// Answers one request.
+pub fn handle(db: &mut Db, request: &Value) -> Value {
+    let cmd = request.get("cmd").and_then(Value::as_str).unwrap_or("");
+    let result = match cmd {
+        "hello" => Ok(json!({ "ok": true, "app": crate::APP_NAME, "version": env!("CARGO_PKG_VERSION") })),
+        "lookup" => lookup(db, request),
+        "info" => info(db, request),
+        "save" => save(db, request),
+        "quick_save" => quick_save(db, request),
+        "trash" => trash(db, request),
+        _ => Err(format!("Unknown request \u{201C}{cmd}\u{201D}")),
+    };
+    result.unwrap_or_else(error)
+}
+
+type Answer = Result<Value, String>;
+
+fn db_err(e: rusqlite::Error) -> String {
+    format!("The bookmarks database could not be used: {e}")
+}
+
+fn str_field<'a>(request: &'a Value, key: &str) -> &'a str {
+    request.get(key).and_then(Value::as_str).unwrap_or("").trim()
+}
+
+fn url_field(request: &Value) -> Result<String, String> {
+    let url = str_field(request, "url");
+    if !db::is_supported_url(url) {
+        return Err("Only web pages (http and https addresses) can be saved.".into());
+    }
+    Ok(url.to_string())
+}
+
+/// The saved bookmark with this address (ignoring small differences such as a trailing slash).
+fn find(lib: &Library, url: &str) -> Option<Id> {
+    let key = db::url_key(url);
+    lib.bookmarks.iter().find(|b| db::url_key(&b.url) == key).map(|b| b.id)
+}
+
+fn folder_name(lib: &Library, folder: Option<Id>) -> String {
+    match folder {
+        Some(id) => lib.folder_path(id),
+        None => "Unsorted".into(),
+    }
+}
+
+fn hex(c: Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
+}
+
+/// Leaves a message for the app to show ("Saved from your browser: …").
+fn remember_save(db: &Db, message: &str) {
+    let stamp = chrono::Utc::now().timestamp_millis();
+    // Failing to write it changes nothing else.
+    let _ = db.set_setting(LAST_SAVED_SETTING, &format!("{stamp}\t{message}"));
+}
+
+/// Is this address saved? (For the mark on the toolbar button.)
+fn lookup(db: &Db, request: &Value) -> Answer {
+    let url = str_field(request, "url");
+    if !db::is_supported_url(url) {
+        return Ok(json!({ "ok": true, "saved": false }));
+    }
+    let lib = db.load().map_err(db_err)?;
+    Ok(json!({ "ok": true, "saved": find(&lib, url).is_some() }))
+}
+
+/// Everything the save window needs: folders, tags, and the bookmark if the page is saved.
+fn info(db: &Db, request: &Value) -> Answer {
+    let lib = db.load().map_err(db_err)?;
+    let folders: Vec<Value> = lib
+        .folder_tree()
+        .into_iter()
+        .map(|(depth, f)| json!({ "id": f.id, "name": f.name, "path": lib.folder_path(f.id), "depth": depth }))
+        .collect();
+    let mut tags: Vec<&db::Tag> = lib.tags.iter().collect();
+    tags.sort_by_key(|t| t.name.to_lowercase());
+    let tags: Vec<Value> = tags.iter().map(|t| json!({ "name": t.name, "color": t.color })).collect();
+    let style =
+        |p: &theme::Palette| -> Vec<Value> { p.tags.iter().map(|(bg, fg)| json!([hex(*bg), hex(*fg)])).collect() };
+
+    let url = str_field(request, "url");
+    let bookmark = find(&lib, url).and_then(|id| lib.bookmark(id)).map(|b| {
+        json!({
+            "id": b.id,
+            "title": b.title,
+            "url": b.url,
+            "folder_id": b.folder_id,
+            "folder": folder_name(&lib, b.folder_id),
+            "tags": b.tag_ids.iter().filter_map(|t| lib.tag(*t)).map(|t| t.name.clone()).collect::<Vec<_>>(),
+            "notes": b.notes,
+            "read_later": b.read_state != ReadState::None,
+            "added_at": b.added_at,
+        })
+    });
+    // The last folder used, if it still exists.
+    let last_folder: Option<Id> =
+        db.setting(LAST_FOLDER_SETTING).and_then(|s| s.parse().ok()).filter(|id| lib.folder(*id).is_some());
+    Ok(json!({
+        "ok": true,
+        "folders": folders,
+        "tags": tags,
+        "tag_styles": { "light": style(&theme::LIGHT), "dark": style(&theme::DARK) },
+        "last_folder": last_folder,
+        "bookmark": bookmark,
+    }))
+}
+
+/// Tag ids for these names, creating the tags that don't exist yet.
+fn tag_ids(db: &Db, lib: &Library, names: &[String]) -> Result<Vec<Id>, String> {
+    let mut ids = Vec::new();
+    let mut created = 0;
+    for name in names {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let id = match lib.tags.iter().find(|t| t.name.eq_ignore_ascii_case(name)) {
+            Some(t) => t.id,
+            None => {
+                // Same colour choice as the app's "New tag".
+                let color = (lib.tags.len() + created) % theme::TAG_COLOR_COUNT;
+                created += 1;
+                db.add_tag(name, color).map_err(db_err)?
+            }
+        };
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Saves a page from the save window: new, or changes to a saved one.
+fn save(db: &mut Db, request: &Value) -> Answer {
+    let url = url_field(request)?;
+    let lib = db.load().map_err(db_err)?;
+    let mut folder: Option<Id> = request.get("folder_id").and_then(Value::as_i64);
+    if let Some(id) = folder
+        && lib.folder(id).is_none()
+    {
+        return Err("That folder no longer exists. Close this window and try again.".into());
+    }
+    let new_folder = str_field(request, "new_folder");
+    if !new_folder.is_empty() {
+        folder = Some(db.add_folder(folder, new_folder).map_err(db_err)?);
+    }
+    let names: Vec<String> = request
+        .get("tags")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let tag_ids = tag_ids(db, &lib, &names)?;
+    let mut title = str_field(request, "title").to_string();
+    if title.is_empty() {
+        title = url.clone();
+    }
+    let read_later = request.get("read_later").and_then(Value::as_bool).unwrap_or(false);
+    // The bookmark being edited, or the one already saved with this address.
+    let existing =
+        request.get("id").and_then(Value::as_i64).filter(|id| lib.bookmark(*id).is_some()).or(find(&lib, &url));
+    let read_state = match (read_later, existing.and_then(|id| lib.bookmark(id))) {
+        (false, _) => ReadState::None,
+        // Keep "already read" if it was.
+        (true, Some(b)) if b.read_state != ReadState::None => b.read_state,
+        (true, _) => ReadState::Unread,
+    };
+    let input = BookmarkInput {
+        folder_id: folder,
+        title: title.clone(),
+        url,
+        notes: request.get("notes").and_then(Value::as_str).unwrap_or("").to_string(),
+        read_state,
+        tag_ids,
+    };
+    let id = match existing {
+        Some(id) => {
+            db.update_bookmark(id, &input).map_err(db_err)?;
+            id
+        }
+        None => db.add_bookmark(&input).map_err(db_err)?,
+    };
+    let _ = db.set_setting(LAST_FOLDER_SETTING, &folder.map(|f| f.to_string()).unwrap_or_default());
+    let lib = db.load().map_err(db_err)?;
+    let folder = folder_name(&lib, folder);
+    remember_save(db, &format!("Saved from your browser: {title}"));
+    Ok(json!({ "ok": true, "id": id, "updated": existing.is_some(), "folder": folder }))
+}
+
+/// Right-click "Save link" / "Add to reading list": saves to Unsorted without asking anything.
+fn quick_save(db: &mut Db, request: &Value) -> Answer {
+    let url = url_field(request)?;
+    let read_later = request.get("read_later").and_then(Value::as_bool).unwrap_or(false);
+    let lib = db.load().map_err(db_err)?;
+    if let Some(b) = find(&lib, &url).and_then(|id| lib.bookmark(id)) {
+        // Already saved: only add it to the reading list if that was asked.
+        if read_later && b.read_state == ReadState::None {
+            db.set_read_state(&[b.id], ReadState::Unread).map_err(db_err)?;
+            remember_save(db, &format!("Added to your reading list from your browser: {}", b.title));
+            return Ok(json!({ "ok": true, "id": b.id, "already": true, "added_to_reading_list": true }));
+        }
+        return Ok(json!({ "ok": true, "id": b.id, "already": true, "folder": folder_name(&lib, b.folder_id) }));
+    }
+    // The browser doesn't say what a right-clicked link's text was, so the page is asked.
+    let mut title = str_field(request, "title").to_string();
+    if title.is_empty() {
+        title = page_title(&url).unwrap_or_else(|| url.clone());
+    }
+    let input = BookmarkInput {
+        folder_id: None,
+        title: title.clone(),
+        url,
+        notes: String::new(),
+        read_state: if read_later { ReadState::Unread } else { ReadState::None },
+        tag_ids: Vec::new(),
+    };
+    let id = db.add_bookmark(&input).map_err(db_err)?;
+    let list = if read_later { "your reading list" } else { "Unsorted" };
+    remember_save(db, &format!("Saved to {list} from your browser: {title}"));
+    Ok(json!({ "ok": true, "id": id, "already": false }))
+}
+
+/// Downloads the start of a page to read its title. None if that fails or takes too long.
+pub fn page_title(url: &str) -> Option<String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(6)))
+        .user_agent(concat!("Mozilla/5.0 (Windows NT 10.0; Win64; x64) MoBeBookmarks/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .into();
+    let resp = agent.get(url).call().ok()?;
+    let mut bytes = Vec::new();
+    resp.into_body().into_reader().take(512 * 1024).read_to_end(&mut bytes).ok()?;
+    title_from_html(&String::from_utf8_lossy(&bytes))
+}
+
+pub fn title_from_html(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let open = lower.find("<title")?;
+    let start = open + lower[open..].find('>')? + 1;
+    let end = start + lower[start..].find("</title")?;
+    let title = crate::importer::decode_entities(&html[start..end]);
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!title.is_empty()).then_some(title)
+}
+
+/// "Remove" in the save window: moves the bookmark to the Trash (it can be restored in the app).
+fn trash(db: &mut Db, request: &Value) -> Answer {
+    let id = request.get("id").and_then(Value::as_i64).ok_or("Which bookmark?")?;
+    let lib = db.load().map_err(db_err)?;
+    let title = lib.bookmark(id).map(|b| b.title.clone()).ok_or("That bookmark is no longer saved.")?;
+    db.trash_bookmarks(&[id]).map_err(db_err)?;
+    remember_save(db, &format!("Moved to the Trash from your browser: {title}"));
+    Ok(json!({ "ok": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(name: &str) -> (Db, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("mobe-bridge-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (db, _) = Db::open(&path).unwrap();
+        (db, path)
+    }
+
+    #[test]
+    fn titles_from_pages() {
+        let html = "<html><head><meta charset=utf-8><TITLE data-x=1>\n  Café &amp; Games\n</title></head>";
+        assert_eq!(title_from_html(html).as_deref(), Some("Café & Games"));
+        assert_eq!(title_from_html("<title></title>"), None);
+        assert_eq!(title_from_html("no title here"), None);
+    }
+
+    #[test]
+    fn framing_round_trip() {
+        let mut buf = Vec::new();
+        write_message(&mut buf, &json!({"cmd": "hello"})).unwrap();
+        write_message(&mut buf, &json!({"cmd": "lookup", "url": "https://é.example/"})).unwrap();
+        let mut input = &buf[..];
+        assert_eq!(read_message(&mut input).unwrap().unwrap()["cmd"], "hello");
+        assert_eq!(read_message(&mut input).unwrap().unwrap()["url"], "https://é.example/");
+        assert!(read_message(&mut input).unwrap().is_none());
+    }
+
+    #[test]
+    fn save_lookup_edit_and_trash() {
+        let (mut db, path) = temp_db("save");
+        let games = db.add_folder(None, "Games").unwrap();
+        db.add_tag("rust", 0).unwrap();
+
+        let url = "https://example.com/page";
+        assert_eq!(handle(&mut db, &json!({"cmd": "lookup", "url": url}))["saved"], false);
+        let saved = handle(
+            &mut db,
+            &json!({"cmd": "save", "url": url, "title": "A page", "folder_id": games,
+                    "new_folder": "Puzzles", "tags": ["Rust", "new one"], "read_later": true}),
+        );
+        assert_eq!(saved["ok"], true, "{saved}");
+        assert_eq!(saved["folder"], "Games / Puzzles");
+        // Same page with a trailing slash counts as saved.
+        assert_eq!(handle(&mut db, &json!({"cmd": "lookup", "url": "https://example.com/page/"}))["saved"], true);
+
+        let info = handle(&mut db, &json!({"cmd": "info", "url": url}));
+        let b = &info["bookmark"];
+        assert_eq!(b["title"], "A page");
+        assert_eq!(b["tags"], json!(["rust", "new one"]), "existing tag reused, new one created");
+        assert_eq!(b["read_later"], true);
+        assert_eq!(info["folders"].as_array().unwrap().len(), 2);
+        assert_eq!(info["last_folder"], b["folder_id"]);
+        assert_eq!(info["tag_styles"]["dark"].as_array().unwrap().len(), 8);
+
+        // Editing changes the same bookmark rather than adding another.
+        let id = b["id"].as_i64().unwrap();
+        let edited = handle(
+            &mut db,
+            &json!({"cmd": "save", "id": id, "url": url, "title": "Renamed", "folder_id": null, "tags": []}),
+        );
+        assert_eq!(edited["updated"], true);
+        assert_eq!(edited["folder"], "Unsorted");
+        let lib = db.load().unwrap();
+        assert_eq!(lib.bookmarks.len(), 1);
+        assert_eq!(lib.bookmarks[0].title, "Renamed");
+        assert_eq!(lib.bookmarks[0].read_state, ReadState::None);
+        assert!(db.setting(LAST_SAVED_SETTING).unwrap().ends_with("\tSaved from your browser: Renamed"));
+
+        assert_eq!(handle(&mut db, &json!({"cmd": "trash", "id": id}))["ok"], true);
+        assert_eq!(handle(&mut db, &json!({"cmd": "lookup", "url": url}))["saved"], false);
+        assert_eq!(db.load().unwrap().trash_bookmarks.len(), 1);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn quick_save_and_errors() {
+        let (mut db, path) = temp_db("quick");
+        // Nothing answers on port 9, so reading the page's title fails at once.
+        let url = "http://127.0.0.1:9/";
+        let first = handle(&mut db, &json!({"cmd": "quick_save", "url": url, "title": ""}));
+        assert_eq!(first["already"], false);
+        let again = handle(&mut db, &json!({"cmd": "quick_save", "url": url, "read_later": true}));
+        assert_eq!(again["added_to_reading_list"], true);
+        let lib = db.load().unwrap();
+        assert_eq!(lib.bookmarks.len(), 1);
+        assert_eq!(lib.bookmarks[0].title, url, "no title: the address is used");
+        assert_eq!(lib.bookmarks[0].read_state, ReadState::Unread);
+
+        assert_eq!(handle(&mut db, &json!({"cmd": "save", "url": "chrome://settings"}))["ok"], false);
+        assert_eq!(handle(&mut db, &json!({"cmd": "nope"}))["ok"], false);
+        let gone = handle(&mut db, &json!({"cmd": "save", "url": url, "folder_id": 999}));
+        assert!(gone["error"].as_str().unwrap().contains("no longer exists"));
+
+        // A broken database still answers, with the reason.
+        let mut broken: Result<Db, String> = Err("Could not open it".into());
+        let mut buf = Vec::new();
+        write_message(&mut buf, &json!({"cmd": "hello"})).unwrap();
+        let mut out = Vec::new();
+        serve(&mut broken, &mut &buf[..], &mut out).unwrap();
+        let answer = read_message(&mut &out[..]).unwrap().unwrap();
+        assert_eq!(answer, json!({"ok": false, "error": "Could not open it"}));
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+}

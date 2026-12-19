@@ -1,0 +1,286 @@
+# MoBe Bookmarks
+
+A bookmark manager for Windows, written in Rust with [egui](https://www.egui.rs/): folders, tags,
+a reading list, dead-link checking, import from your browsers (including Opera's open tabs and
+workspaces), and an extension to save pages from Opera, Chrome or Edge.
+
+## Download
+
+Get the latest `MoBeBookmarks-…-windows-x64.zip` from the
+[Releases page](https://github.com/MoBeReal/mobe-bookmarks/releases), unzip it, and run
+`mobe-bookmarks.exe`. Keep `mobe-bookmarks-host.exe` in the same folder: it's the helper the
+browser extension uses. Windows may warn that the app is from an unknown publisher (it isn't
+signed); choose **More info → Run anyway**.
+
+To build it yourself instead, see [Build and run](#build-and-run).
+
+## Version 0.9.1: Recently added
+
+- **Recently added** in the sidebar shows what you saved lately, newest first, grouped by day
+  (*Today*, *Yesterday*, the weekday, then dates). Choose how far back it looks: **Today**,
+  **Last 7 days** (the default), **Last 30 days** or **Last 3 months**. Your choice is remembered,
+  and the number next to it in the sidebar follows it.
+- Bookmarks imported from a browser keep the date they were bookmarked there, so an import
+  doesn't fill this view with old bookmarks.
+
+## Version 0.9: browser extension
+
+Save pages straight from Opera, Chrome or Edge, even when the app is closed.
+
+- **Toolbar button** (or **Alt+Shift+B**): a small window to save the page you're on, with its
+  title, folder (or a new folder), tags (with suggestions; new tags are created), a note, and the
+  reading list. On a page that's already saved, the same window edits it, or **Remove** moves it
+  to the Trash.
+- **✓ on the button** when the page you're on is already saved.
+- **Right-click** a page or a link: *Save page to MoBe Bookmarks…*, *Add page to reading list*,
+  *Save link to MoBe Bookmarks* (to Unsorted, with the linked page's real title) and
+  *Add link to reading list*. **Alt+Shift+R** adds the page you're on to the reading list.
+- **The app updates by itself** when something is saved from the browser, and says what was saved.
+
+### Setting it up (once)
+
+1. Use a release zip (it has both programs), or build with `cargo build --release`, which also
+   builds the small helper program the browser uses (`mobe-bookmarks-host.exe`); `cargo run`
+   alone doesn't.
+2. In the app, choose **Browser extension…** at the bottom of the sidebar and press
+   **Connect browsers**. This copies the helper to the data folder and registers it for your
+   Windows account (no administrator rights needed).
+3. In Opera, go to `opera://extensions`, turn on **Developer mode**, click **Load unpacked** and
+   choose the folder shown in the dialog (`%APPDATA%\MoBe Bookmarks\Browser extension`).
+   Chrome and Edge: the same at `chrome://extensions` or `edge://extensions`.
+4. Pin the button: in Opera, click the cube in the toolbar, then the pin next to MoBe Bookmarks.
+
+When a new version of the app starts, it updates the extension's files and the helper by itself;
+click the extension's reload arrow on the extensions page, or restart the browser, to use it.
+
+## Version 0.8: link status, website icons, your own order
+
+- **Every checked link shows its status**, including a green **✓ Works** badge for links that
+  answered normally. In **Link check** (sidebar), the filter now also has **Works** and
+  **Not checked yet**.
+- **Website icons.** Each site's real icon replaces the letter tile. Icons are fetched in the
+  background the first time a site appears, then saved, so the list stays fast and works offline.
+  Sites without an icon keep their letter. If a site can't be reached, the app tries again next
+  time. To turn icons off or fetch them again, use **Export, backups & icons…** at the bottom of
+  the sidebar.
+- **Your own order inside a folder.** Choose **Custom order** in the sort menu, then drag a bookmark
+  above or below another one (a blue line shows where it will land). Dropping on the middle of a
+  bookmark still merges the two into a new folder. The sort you pick is remembered.
+- **Import a JSON export.** In **Import bookmarks…**, *Choose a bookmarks file* now also accepts
+  the JSON files made by **Export**, with notes, tags (and their colours), the reading list and
+  the order.
+
+## Version 0.7: dark mode, backups, export
+
+- **Dark mode.** The **Theme** item at the bottom of the sidebar switches between *same as
+  Windows* (the default; follows your Windows setting), *light* and *dark*. Your choice is saved.
+- **Automatic backups** of all your bookmarks, kept in a `Backups` folder next to the database:
+  once a day when the app starts, before each import, before emptying the Trash or deleting a
+  folder for good, and before restoring a backup. The 30 most recent are kept.
+- **Export & backups…** (bottom of the sidebar):
+  - **Export** to a **bookmarks HTML file**, which any browser can import (folders, tags and dates
+    included), or to **JSON** with everything: notes, tags, reading list, link-check results.
+    Export everything, or just the folder you're viewing.
+  - **Backups**: see the list, **Back up now**, or **Restore…** one. Restoring first backs up your
+    current bookmarks, so it can be reversed.
+  - **Open data folder** moved here from the sidebar.
+
+## Version 0.6.1: Opera workspaces
+
+- Importing Opera's **open tabs** now groups them **by workspace**, using your workspace names and
+  Opera's order (each workspace becomes a folder; untick the ones you don't want, or use All / None).
+  Other browsers, or Opera without workspaces, are still grouped by window.
+- How it works: Opera stores the workspace names in the profile's `Preferences` file
+  (ui → workspaces → config), and tags each tab in the session file with a `workspaces_state`
+  value holding the workspace's id.
+- While Opera is running it keeps its newest session file locked; the app now uses the most
+  recent one it can read (normally saved moments earlier) instead of failing.
+- A link open in two workspaces is imported once, into the first workspace.
+- The import dialog now fits on smaller windows.
+
+## Version 0.6: link checker
+
+- **Check links** (top right of any list or folder) checks the bookmarks shown, or only the selected
+  ones if several are selected. Right-click → **Check link** for a single one. A bar shows the
+  progress, with a **Stop** button.
+- Each link is marked:
+  - **Broken**: the page is gone (404/410) or the website's name no longer exists
+  - **Moved**: it now redirects somewhere else (hover to see where)
+  - **Uncertain**: possibly temporary (timeout, server error, "forbidden", "too many requests").
+    Worth a look, not necessarily a delete.
+  - Redirects that only add https, "www." or a trailing slash count as working.
+- **Link problems** in the sidebar lists everything found, most serious first, with a filter.
+  **Use new addresses** updates all moved links at once (or right-click → *Use new address*).
+- Right-click a problem link for **Open in the Wayback Machine** (an archived copy) or **Mark link
+  as working** if you know it's fine.
+- Hover any checked bookmark to see the result and when it was checked.
+- If the computer seems to be offline, "website not found" is reported as Uncertain, not Broken.
+- Links are checked 8 at a time in the background; the app stays usable meanwhile. The check
+  only asks each page for its status; nothing is downloaded or sent.
+
+## Version 0.5: drag and drop, selecting several
+
+- **Drag bookmarks** onto a folder in the sidebar to move them, onto **Unsorted** to take them out
+  of their folder, onto **Read later** to add them to the reading list, onto a **tag** to tag them,
+  or onto **Trash**.
+- **Drop a bookmark onto another bookmark** to put both in a new folder (you're asked for its name).
+- **Drag folders** onto another folder to nest them, or onto the **Folders** heading to move them
+  back to the top level (also: right-click → *Move to top level*). A folder can't be dropped into
+  itself or its own subfolders.
+- **Select several bookmarks**: Ctrl+click adds or removes one, Shift+click selects a range,
+  Ctrl+A selects everything in the list. Dragging any selected bookmark takes all of them.
+  Right-click offers Open, Read later, Move to, Tag with, Put in a new folder, Move to Trash for
+  all of them. **Delete** moves them all to the Trash (one Undo brings them back).
+- Esc cancels a drag, or clears the selection.
+
+## Version 0.4: Trash
+
+- Deleting no longer removes anything right away: bookmarks and folders go to the **Trash**
+  (in the sidebar), where you can **Restore** them or **Delete forever**. **Empty Trash…** clears it.
+- After each delete, the message at the bottom has an **Undo** button (also **Ctrl+Z**), which
+  puts things back exactly as they were, including bookmarks moved out of a deleted folder.
+- Deleting a bookmark (right-click → **Move to Trash**, or the **Delete** key) needs no
+  confirmation any more, since it can be undone.
+- Deleting a folder that holds bookmarks asks whether to move them to the Trash with it, or keep
+  them (moved to Unsorted). Empty folders go straight to the Trash.
+- In the Trash, a folder shows how many bookmarks were deleted with it, and restoring it brings
+  them all back. A bookmark restored on its own brings back its folder if needed.
+- **Unsorted → Move all to Trash…** clears out bookmarks that aren't in any folder.
+- Things in the Trash don't count as duplicates, and are left out of searches and imports.
+- Older databases are upgraded automatically the first time you open them with this version.
+- Fixed: the Edit and Open buttons on a bookmark row could flicker and miss clicks.
+
+## Version 0.3: import open tabs
+
+- The import dialog also lists **open tabs** for Opera and the other Chromium-based browsers
+  (Chrome, Edge, Brave, Vivaldi). Choose one to save the tabs as bookmarks, grouped by window
+  (untick windows you don't want).
+- They go into a dated folder such as "Opera tabs — Dec 18, 2026". Importing again on the same day
+  adds only new tabs; another day gets its own folder.
+- Start pages and other browser pages (`opera://startpage`, `about:blank`…) are skipped.
+- The tabs come from the browser's session file (`Sessions\Session_…` in the profile folder),
+  which it updates every few seconds. That format isn't documented, so a browser update could
+  break this feature. The fallback always works: in Opera, right-click a tab → **Save** →
+  **All tabs to Speed Dial folder**, then import Opera's bookmarks (keep *Speed Dial* ticked).
+  That only saves the current workspace of the current window.
+
+## Version 0.2: import from browsers
+
+- **Import bookmarks…** (bottom of the sidebar) finds the browsers on your computer and shows each
+  profile with its number of bookmarks:
+  - Opera, Opera GX and other Opera variants, Chrome, Edge, Brave, Vivaldi, Chromium
+  - Firefox (all profiles; Firefox tags become MoBe tags)
+  - any **bookmarks HTML file** exported from a browser
+- Choose which groups to bring in (for example, untick Opera's *Speed Dial*), and whether to put
+  everything in a new folder such as "Imported from Opera".
+- **Skip links I already have**: the dialog shows how many are already saved before you import.
+  Links count as the same even if they differ only by http/https, "www.", a trailing slash,
+  a #section or tracking codes such as `utm_source`.
+- Importing the same browser again only adds what's new: folders with the same name are merged.
+- Browser-internal links (`javascript:` bookmarklets, `chrome://`, `opera://`…) and the browser's
+  trash are left out.
+- **Duplicates** view in the sidebar (shown when you have any) lists links saved more than once,
+  grouped together, so you can delete the extra copies.
+- Your browsers are only read, never changed. Firefox keeps its bookmarks database locked while it's
+  running, so the app reads a temporary copy.
+
+## Version 0.1
+
+- Nested folders: create, rename, delete
+- Bookmarks with title, web address, folder, tags, notes
+- Your own tags, each with a colour; click a tag to see everything with it
+- Reading list (**Read later**), with read / unread
+- Search across titles, links, notes and tags
+- Sort by newest, oldest or title
+- Open in browser, copy link, move to another folder (right-click a bookmark)
+
+On first launch the app adds a few sample folders, tags and bookmarks so it isn't empty. Delete them whenever you like.
+
+## Build and run
+
+Requires Rust 1.95 or newer (run `rustup update` first). On Windows you also need the
+Visual Studio C++ Build Tools, which the Rust installer sets up.
+
+```
+cargo build --release
+cargo run --release
+```
+
+`cargo build` makes both the app and the helper for the browser extension; after that,
+`cargo run --release` is enough until the next update. The first build takes a few minutes,
+mostly to compile egui and SQLite.
+
+## Publishing a release
+
+Every push to GitHub builds and tests the app on Windows (see the **Actions** tab), and the zip
+can be downloaded from the run's page for 30 days. To publish a release:
+
+1. Set the new version in `Cargo.toml` and in `extension/manifest.json` (a test checks that they
+   match), and add a section to this README.
+2. Commit and push.
+3. Tag the version and push the tag:
+
+   ```
+   git tag v0.9.1
+   git push origin v0.9.1
+   ```
+
+GitHub then builds both programs and publishes a release named after the tag, with the zip
+attached and a list of changes. The build stops if the tag doesn't match the version in
+`Cargo.toml`.
+
+## Where your data is stored
+
+One SQLite file:
+
+- Windows: `%APPDATA%\MoBe Bookmarks\bookmarks.db`
+- Linux: `~/.local/share/MoBe Bookmarks/bookmarks.db`
+
+**Export & backups… → Open data folder** opens it. To back up your bookmarks, copy that file
+while the app is closed. To use a different file, set the `MOBE_BOOKMARKS_DB` environment variable.
+
+## Keyboard shortcuts
+
+| Keys | Action |
+|---|---|
+| Ctrl+N | Add bookmark |
+| Ctrl+F | Search |
+| Esc | Clear search, close dialog, cancel a drag, or clear the selection |
+| Enter | Open selected bookmarks |
+| F2 | Edit selected bookmark |
+| Delete | Move selected bookmarks to the Trash |
+| Ctrl+A | Select all bookmarks in the list |
+| Ctrl+Z | Undo the last move to the Trash |
+| Ctrl+Enter | Save in the bookmark dialog |
+
+Double-click a bookmark to open it. Right-click bookmarks, folders and tags for more options.
+
+## Code layout
+
+- `src/main.rs`: startup and window; `src/lib.rs`: what the app and the helper share, data folder
+- `src/host/main.rs`: the helper program the browser extension talks to
+- `src/bridge.rs`: the helper's requests (look up, save, edit, remove a page)
+- `src/browsers.rs`: Connect browsers: installs the extension's files and registers the helper
+- `extension/`: the browser extension (built into the app, which writes it out when connecting)
+- `src/app/browser_ui.rs`: the Browser extension dialog, and noticing saves from the browser
+- `.github/workflows/build.yml`: the automatic Windows build and release
+- `src/db.rs`: SQLite storage, data model, import and duplicate detection
+- `src/importer.rs`: finds browsers and reads Chromium, Firefox and HTML bookmark formats
+- `src/sessions.rs`: reads open tabs from Chromium/Opera session files
+- `src/linkcheck.rs`: checks links in background threads
+- `src/backups.rs`, `src/export.rs`: automatic backups; HTML and JSON export
+- `src/favicons.rs`, `src/app/icons.rs`: fetching, storing and drawing website icons
+- `src/app/links_ui.rs`, `src/app/trash_ui.rs`: the link-check progress and the Trash view
+- `src/app.rs`: the window: sidebar, list, dialogs
+- `src/app/import_ui.rs`: the Import bookmarks dialog
+- `src/theme.rs`: colours, fonts (Segoe UI on Windows), egui style
+- `src/widgets.rs`: custom-painted widgets (rows, pills, icons, buttons)
+
+Run `cargo test` for the storage and import tests.
+
+## Ideas for later
+
+- Schedule a link check (for example, once a week when the app starts)
+- Search inside the reading list by how long ago a link was added
+- From the extension: save all the tabs of a window at once into a new folder
+- A Firefox version of the extension (Firefox needs extensions to be signed by Mozilla)

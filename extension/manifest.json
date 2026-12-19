@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "MoBe Bookmarks",
+  "version": "0.9.1",
+  "description": "Save the page you're on to MoBe Bookmarks, with folders, tags and a reading list.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxDQLzeJLG3tXYLPz0rDWc8Shk/JZfgAAPRADQ7Vt93uGILyGuIWbHU/LYuoQ8Z7HMuJeswC3BcOrmKkecy6C3RWN1Dj5F6qVdHBloThKxOzlViEuO+mAggGmBWfmWqxF2rUqV3KAf/tb6PMfjs9U7i/U3fUv32QQBCT4N2/XGbl3K/NeNwI3WPJkajZnisKJz15PsiQ7hu1L3fdtdp/d5vnokO0pJoitOS5Utrps9+ddpgjaXXOxnMoAhNhWqxi2KTCffaV7/61xn03BrmNzoc9Gc8MZFa0v2hJWwAIwZ6fCGoNhyYZGVboSQi/juFBNEOLXlF3i0WnmlYcffk0UNwIDAQAB",
+  "minimum_chrome_version": "116",
+  "permissions": ["nativeMessaging", "contextMenus", "tabs"],
+  "background": { "service_worker": "background.js" },
+  "action": {
+    "default_title": "Save to MoBe Bookmarks (Alt+Shift+B)",
+    "default_popup": "popup.html",
+    "default_icon": { "16": "icons/icon16.png", "32": "icons/icon32.png", "48": "icons/icon48.png" }
+  },
+  "icons": { "16": "icons/icon16.png", "32": "icons/icon32.png", "48": "icons/icon48.png", "128": "icons/icon128.png" },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": { "default": "Alt+Shift+B" },
+      "description": "Save this page"
+    },
+    "reading-list": {
+      "suggested_key": { "default": "Alt+Shift+R" },
+      "description": "Add this page to the reading list"
+    }
+  }
+}

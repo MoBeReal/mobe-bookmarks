@@ -1,0 +1,32 @@
+[package]
+name = "mobe-bookmarks"
+version = "0.9.1"
+edition = "2024"
+rust-version = "1.95"
+description = "A bookmark manager with folders, tags and a reading list, written in Rust with egui."
+license = "MIT"
+default-run = "mobe-bookmarks"
+
+[dependencies]
+chrono = "0.4.46"
+dirs = "7.0.0"
+eframe = "0.38.1"
+rfd = "0.18.0"
+rusqlite = { version = "0.44.0", features = ["bundled", "backup"] }
+serde_json = "1.0.157"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
+# TLS for the link checker, with the "ring" crypto backend (builds with just a C compiler on Windows).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+url = "2.5.9"
+webbrowser = "1.2.8"
+image = { version = "0.25.10", default-features = false, features = ["png", "ico", "jpeg", "gif", "bmp", "webp"] }
+
+# The helper the browser extension talks to (see src/host/main.rs).
+[[bin]]
+name = "mobe-bookmarks-host"
+path = "src/host/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

@@ -1,0 +1,35 @@
+//! MoBe Bookmarks: the code shared by the app and its browser helper
+//! (`mobe-bookmarks-host`, which the browser extension talks to).
+
+pub mod app;
+pub mod backups;
+pub mod bridge;
+pub mod browsers;
+pub mod db;
+pub mod export;
+pub mod favicons;
+pub mod importer;
+pub mod linkcheck;
+pub mod sessions;
+pub mod theme;
+pub mod widgets;
+
+use std::path::PathBuf;
+
+pub const APP_NAME: &str = "MoBe Bookmarks";
+
+/// The app's data folder: %APPDATA%\MoBe Bookmarks on Windows.
+pub fn data_dir() -> PathBuf {
+    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join(APP_NAME)
+}
+
+/// Where the database lives: %APPDATA%\MoBe Bookmarks\bookmarks.db on Windows.
+/// Set MOBE_BOOKMARKS_DB to use a different file (handy for testing).
+pub fn database_path() -> std::io::Result<PathBuf> {
+    if let Ok(p) = std::env::var("MOBE_BOOKMARKS_DB") {
+        return Ok(PathBuf::from(p));
+    }
+    let dir = data_dir();
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir.join("bookmarks.db"))
+}

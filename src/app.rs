@@ -1,0 +1,2664 @@
+//! The main window: sidebar, bookmark list and dialogs.
+
+use std::collections::HashSet;
+
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Key, Layout, Margin, Pos2, Rect, RichText,
+    ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
+};
+
+use crate::db::{self, Bookmark, BookmarkInput, Db, Id, Library, LinkStatus, ReadState, TrashReceipt};
+use crate::theme;
+use crate::widgets::{self, Icon, NavItem};
+
+mod backup_ui;
+mod browser_ui;
+mod icons;
+mod import_ui;
+mod links_ui;
+mod trash_ui;
+use import_ui::ImportState;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    All,
+    /// Bookmarks added lately, grouped by day.
+    Recent,
+    ReadLater,
+    Unsorted,
+    Folder(Id),
+    Tag(Id),
+    Duplicates,
+    Trash,
+    /// Broken, moved and uncertain links found by the link checker.
+    Links,
+}
+
+/// Which link problems the Link problems view shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProblemFilter {
+    All,
+    Broken,
+    Moved,
+    Uncertain,
+    Works,
+    NotChecked,
+}
+
+impl ProblemFilter {
+    fn label(self) -> &'static str {
+        match self {
+            ProblemFilter::All => "All problems",
+            ProblemFilter::Broken => "Broken",
+            ProblemFilter::Moved => "Moved",
+            ProblemFilter::Uncertain => "Uncertain",
+            ProblemFilter::Works => "Works",
+            ProblemFilter::NotChecked => "Not checked yet",
+        }
+    }
+}
+
+/// How far back "Recently added" looks.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RecentPeriod {
+    Today,
+    Week,
+    Month,
+    Quarter,
+}
+
+impl RecentPeriod {
+    const ALL: [RecentPeriod; 4] =
+        [RecentPeriod::Today, RecentPeriod::Week, RecentPeriod::Month, RecentPeriod::Quarter];
+
+    fn label(self) -> &'static str {
+        match self {
+            RecentPeriod::Today => "Today",
+            RecentPeriod::Week => "Last 7 days",
+            RecentPeriod::Month => "Last 30 days",
+            RecentPeriod::Quarter => "Last 3 months",
+        }
+    }
+    fn days(self) -> i64 {
+        match self {
+            RecentPeriod::Today => 1,
+            RecentPeriod::Week => 7,
+            RecentPeriod::Month => 30,
+            RecentPeriod::Quarter => 91,
+        }
+    }
+    fn key(self) -> &'static str {
+        match self {
+            RecentPeriod::Today => "today",
+            RecentPeriod::Week => "week",
+            RecentPeriod::Month => "month",
+            RecentPeriod::Quarter => "quarter",
+        }
+    }
+    fn from_key(key: &str) -> Self {
+        Self::ALL.into_iter().find(|p| p.key() == key).unwrap_or(RecentPeriod::Week)
+    }
+    /// Start of the period (local midnight), in seconds like `added_at`.
+    fn since(self) -> i64 {
+        let today = chrono::Local::now().date_naive();
+        let first = today - chrono::Days::new(self.days() as u64 - 1);
+        first
+            .and_hms_opt(0, 0, 0)
+            .and_then(|t| t.and_local_timezone(chrono::Local).earliest())
+            .map(|t| t.timestamp())
+            .unwrap_or(0)
+    }
+}
+
+/// "Today", "Yesterday", the weekday this week, else the date. For the Recently added groups.
+fn day_label(added_at: i64) -> String {
+    use chrono::TimeZone;
+    let today = chrono::Local::now().date_naive();
+    let Some(day) = chrono::Local.timestamp_opt(added_at, 0).single().map(|t| t.date_naive()) else {
+        return String::new();
+    };
+    match (today - day).num_days() {
+        ..=0 => "Today".into(),
+        1 => "Yesterday".into(),
+        2..=6 => day.format("%A").to_string(),
+        _ if day.format("%Y").to_string() == today.format("%Y").to_string() => day.format("%A, %B %-d").to_string(),
+        _ => day.format("%B %-d, %Y").to_string(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sort {
+    Newest,
+    Oldest,
+    Title,
+    /// The order the user arranged by dragging (and imports keep the browser's order).
+    Custom,
+}
+
+impl Sort {
+    fn label(self) -> &'static str {
+        match self {
+            Sort::Newest => "Newest first",
+            Sort::Oldest => "Oldest first",
+            Sort::Title => "Title A–Z",
+            Sort::Custom => "Custom order",
+        }
+    }
+    fn key(self) -> &'static str {
+        match self {
+            Sort::Newest => "newest",
+            Sort::Oldest => "oldest",
+            Sort::Title => "title",
+            Sort::Custom => "custom",
+        }
+    }
+    fn from_key(s: &str) -> Self {
+        match s {
+            "oldest" => Sort::Oldest,
+            "title" => Sort::Title,
+            "custom" => Sort::Custom,
+            _ => Sort::Newest,
+        }
+    }
+}
+
+struct BookmarkForm {
+    id: Option<Id>,
+    url: String,
+    title: String,
+    notes: String,
+    folder_id: Option<Id>,
+    reading_list: bool,
+    original_read_state: ReadState,
+    tag_ids: Vec<Id>,
+    new_tag: String,
+    error: Option<String>,
+    focus_first: bool,
+}
+
+enum Dialog {
+    Bookmark(BookmarkForm),
+    Folder {
+        id: Option<Id>,
+        parent: Option<Id>,
+        name: String,
+        error: Option<String>,
+        focus_first: bool,
+    },
+    Tag {
+        id: Option<Id>,
+        name: String,
+        color: usize,
+        error: Option<String>,
+        focus_first: bool,
+    },
+    /// Name the folder made by dropping bookmarks onto another bookmark.
+    Merge {
+        target: Id,
+        dragged: Vec<Id>,
+        name: String,
+        error: Option<String>,
+        focus_first: bool,
+    },
+    Confirm {
+        title: String,
+        message: String,
+        /// Label of the red button, which carries out `target`.
+        confirm: String,
+        target: DeleteTarget,
+        /// An optional second choice, shown as a plain button (e.g. "Keep bookmarks").
+        alt: Option<(String, DeleteTarget)>,
+    },
+    Import(Box<ImportState>),
+    Backups(Box<backup_ui::BackupsState>),
+    Browser(Box<browser_ui::BrowserState>),
+}
+
+#[derive(Clone, Copy)]
+enum DeleteTarget {
+    /// Move a folder to the Trash, with its bookmarks or keeping them (moved to Unsorted).
+    TrashFolder {
+        id: Id,
+        keep_bookmarks: bool,
+    },
+    /// Move every bookmark that isn't in a folder to the Trash.
+    TrashUnsorted,
+    /// Tags are deleted directly (they hold no bookmarks).
+    Tag(Id),
+    /// Permanent deletes, from the Trash.
+    BookmarkForever(Id),
+    FolderForever(Id),
+    EmptyTrash,
+}
+
+/// What is being dragged.
+#[derive(Clone, Debug)]
+enum Drag {
+    Bookmarks(Vec<Id>),
+    Folder(Id),
+}
+
+/// Places in the sidebar that accept a drop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DropTarget {
+    ReadLater,
+    Unsorted,
+    Trash,
+    Folder(Id),
+    TopLevel,
+    Tag(Id),
+}
+
+/// Things the user asked for while the UI was being drawn; applied afterwards.
+enum Action {
+    Show(View),
+    Open(Id),
+    AddBookmark,
+    EditBookmark(Id),
+    Select {
+        id: Id,
+        ctrl: bool,
+        shift: bool,
+    },
+    SelectAll,
+    OpenMany(Vec<Id>),
+    TrashMany(Vec<Id>),
+    SetReadState(Vec<Id>, ReadState),
+    Move(Vec<Id>, Option<Id>),
+    TagMany(Vec<Id>, Id),
+    MoveFolder(Id, Option<Id>),
+    AskMerge {
+        target: Id,
+        dragged: Vec<Id>,
+    },
+    /// Put `ids` just before or after `target`, in target's folder (custom order).
+    Reorder {
+        target: Id,
+        after: bool,
+        ids: Vec<Id>,
+    },
+    CopyLink(Id),
+    NewFolder(Option<Id>),
+    RenameFolder(Id),
+    AskDeleteFolder(Id),
+    NewTag,
+    EditTag(Id),
+    AskDeleteTag(Id),
+    ToggleExpanded(Id),
+    OpenImport,
+    CycleTheme,
+    OpenBackups,
+    OpenBrowser,
+    AskDeleteUnsorted,
+    RestoreBookmark(Id),
+    RestoreFolder(Id),
+    AskDeleteForever(DeleteTarget),
+    Undo(TrashReceipt),
+    CheckLinks(Vec<Id>),
+    StopCheck,
+    UseNewAddress(Vec<Id>),
+    MarkLinksOk(Vec<Id>),
+    OpenArchive(Id),
+}
+
+struct Toast {
+    message: String,
+    error: bool,
+    /// Time it appeared (0 until first drawn).
+    started: f64,
+    /// Offer "Undo" for a move to the Trash.
+    undo: Option<TrashReceipt>,
+}
+
+pub struct BookmarkApp {
+    db: Db,
+    lib: Library,
+    view: View,
+    search: String,
+    sort: Sort,
+    show_read: bool,
+    expanded: HashSet<Id>,
+    /// Selected bookmarks (Ctrl+click and Shift+click select several).
+    selected: Vec<Id>,
+    /// Where a Shift+click range starts.
+    anchor: Option<Id>,
+    dialog: Option<Dialog>,
+    toast: Option<Toast>,
+    /// The link check in progress, if any.
+    checker: Option<crate::linkcheck::Checker>,
+    /// Results not yet saved (they are saved a few times a second, not one by one).
+    check_pending: Vec<crate::linkcheck::CheckResult>,
+    check_saved_at: f64,
+    problem_filter: ProblemFilter,
+    recent: RecentPeriod,
+    theme_choice: theme::ThemeChoice,
+    /// Website icons (inside a RefCell: rows are drawn through `&self`).
+    icons: std::cell::RefCell<icons::IconCache>,
+    show_icons: bool,
+    /// Last seen database version, to notice bookmarks saved from the browser.
+    db_version: i64,
+    /// Last "saved from your browser" message already shown.
+    browser_seen: Option<String>,
+    /// The theme last applied (true = dark), so it is only redone when it changes.
+    applied_dark: Option<bool>,
+    focus_search: bool,
+}
+
+impl BookmarkApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, db: Db) -> Self {
+        theme::install_fonts(&cc.egui_ctx);
+        let theme_choice = theme::ThemeChoice::from_key(&db.setting("theme").unwrap_or_default());
+        let sort = Sort::from_key(&db.setting("sort").unwrap_or_default());
+        let recent = RecentPeriod::from_key(&db.setting("recent").unwrap_or_default());
+        let show_icons = db.setting("icons").as_deref() != Some("off");
+        let icons = icons::IconCache::new(db.favicons().unwrap_or_default());
+        let lib = db.load().unwrap_or_default();
+        let expanded = lib.folders.iter().map(|f| f.id).collect();
+        // Once a day, keep a copy of everything.
+        let backup_error = crate::backups::daily(&db).err();
+        let mut app = Self {
+            db,
+            lib,
+            view: View::All,
+            search: String::new(),
+            sort,
+            show_read: false,
+            expanded,
+            selected: Vec::new(),
+            anchor: None,
+            dialog: None,
+            toast: None,
+            checker: None,
+            check_pending: Vec::new(),
+            check_saved_at: 0.0,
+            problem_filter: ProblemFilter::All,
+            recent,
+            theme_choice,
+            applied_dark: None,
+            icons,
+            show_icons,
+            db_version: 0,
+            browser_seen: None,
+            focus_search: false,
+        };
+        app.db_version = app.db.data_version();
+        app.browser_seen = app.db.setting(crate::bridge::LAST_SAVED_SETTING);
+        browser_ui::watch_database(cc.egui_ctx.clone(), app.db.path().to_path_buf());
+        // Keep the extension's files and the helper up to date with this version.
+        std::thread::spawn(crate::browsers::refresh_if_connected);
+        if let Some(e) = backup_error {
+            app.notify_error(e);
+        }
+        app
+    }
+
+    fn reload(&mut self) {
+        match self.db.load() {
+            Ok(lib) => self.lib = lib,
+            Err(e) => self.notify_error(format!("Could not read the database: {e}")),
+        }
+        let lib = &self.lib;
+        self.selected.retain(|id| lib.bookmark(*id).is_some());
+        let view_gone = match self.view {
+            View::Folder(id) => self.lib.folder(id).is_none(),
+            View::Tag(id) => self.lib.tag(id).is_none(),
+            _ => false,
+        };
+        if view_gone {
+            self.view = View::All;
+        }
+    }
+
+    fn poll_icons(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let fetched = self.icons.borrow_mut().poll(now);
+        if !fetched.is_empty() {
+            // Not worth bothering the user if this fails: icons are fetched again next time.
+            let _ = self.db.save_favicons(&fetched);
+        }
+        if self.icons.borrow().busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        }
+    }
+
+    /// Makes a safety backup; a failure is reported but doesn't block what follows.
+    fn backup_before(&mut self, reason: crate::backups::Reason) {
+        if let Err(e) = crate::backups::make(&self.db, reason) {
+            self.notify_error(e);
+        }
+    }
+
+    fn notify(&mut self, msg: impl Into<String>) {
+        self.toast = Some(Toast { message: msg.into(), error: false, started: 0.0, undo: None });
+    }
+
+    /// Message with an "Undo" button, after something was moved to the Trash.
+    fn notify_undo(&mut self, msg: impl Into<String>, receipt: TrashReceipt) {
+        self.toast = Some(Toast { message: msg.into(), error: false, started: 0.0, undo: Some(receipt) });
+    }
+
+    fn notify_error(&mut self, msg: impl Into<String>) {
+        self.toast = Some(Toast { message: msg.into(), error: true, started: 0.0, undo: None });
+    }
+
+    /// Runs a database write, reloads, and reports failures.
+    fn write<T>(&mut self, result: rusqlite::Result<T>) -> Option<T> {
+        match result {
+            Ok(v) => {
+                self.reload();
+                Some(v)
+            }
+            Err(e) => {
+                self.notify_error(format!("Could not save: {e}"));
+                None
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Which bookmarks to show
+    // ---------------------------------------------------------------------
+
+    fn visible_bookmarks(&self) -> Vec<&Bookmark> {
+        let query = self.search.trim().to_lowercase();
+        let mut list: Vec<&Bookmark> = if !query.is_empty() {
+            self.lib.bookmarks.iter().filter(|b| self.matches(b, &query)).collect()
+        } else {
+            match self.view {
+                View::All => self.lib.bookmarks.iter().collect(),
+                View::Recent => {
+                    // Always newest first, so the day groups read from today backwards.
+                    let since = self.recent.since();
+                    let mut list: Vec<&Bookmark> = self.lib.bookmarks.iter().filter(|b| b.added_at >= since).collect();
+                    list.sort_by(|a, b| b.added_at.cmp(&a.added_at).then(b.id.cmp(&a.id)));
+                    return list;
+                }
+                View::Unsorted => self.lib.bookmarks.iter().filter(|b| b.folder_id.is_none()).collect(),
+                View::ReadLater => self
+                    .lib
+                    .bookmarks
+                    .iter()
+                    .filter(|b| {
+                        b.read_state == ReadState::Unread || (self.show_read && b.read_state == ReadState::Read)
+                    })
+                    .collect(),
+                View::Folder(id) => {
+                    let ids: HashSet<Id> = self.lib.descendants(id).into_iter().collect();
+                    self.lib.bookmarks.iter().filter(|b| b.folder_id.is_some_and(|f| ids.contains(&f))).collect()
+                }
+                View::Tag(id) => self.lib.bookmarks.iter().filter(|b| b.tag_ids.contains(&id)).collect(),
+                View::Trash => Vec::new(),
+                View::Links => {
+                    let f = self.problem_filter;
+                    let mut list: Vec<&Bookmark> = self
+                        .lib
+                        .bookmarks
+                        .iter()
+                        .filter(|b| match f {
+                            ProblemFilter::All => b.link_status.is_problem(),
+                            ProblemFilter::Broken => b.link_status == LinkStatus::Broken,
+                            ProblemFilter::Moved => b.link_status == LinkStatus::Moved,
+                            ProblemFilter::Uncertain => b.link_status == LinkStatus::Uncertain,
+                            ProblemFilter::Works => b.link_status == LinkStatus::Ok,
+                            ProblemFilter::NotChecked => b.link_status == LinkStatus::Unchecked,
+                        })
+                        .collect();
+                    // Most serious first.
+                    let rank = |s: LinkStatus| match s {
+                        LinkStatus::Broken => 0,
+                        LinkStatus::Moved => 1,
+                        _ => 2,
+                    };
+                    list.sort_by_key(|b| (rank(b.link_status), b.title.to_lowercase()));
+                    return list;
+                }
+                View::Duplicates => {
+                    // Keep each group of copies together, oldest first.
+                    let ids: HashSet<Id> = self.lib.duplicate_groups().into_values().flatten().collect();
+                    let mut list: Vec<&Bookmark> = self.lib.bookmarks.iter().filter(|b| ids.contains(&b.id)).collect();
+                    list.sort_by_cached_key(|b| (db::url_key(&b.url), b.added_at, b.id));
+                    return list;
+                }
+            }
+        };
+        match self.sort {
+            Sort::Newest => list.sort_by(|a, b| b.added_at.cmp(&a.added_at).then(b.id.cmp(&a.id))),
+            Sort::Oldest => list.sort_by(|a, b| a.added_at.cmp(&b.added_at).then(a.id.cmp(&b.id))),
+            Sort::Title => list.sort_by_key(|b| b.title.to_lowercase()),
+            Sort::Custom => {
+                // Folder by folder (a folder's own bookmarks before its subfolders'), then as arranged.
+                list.sort_by_cached_key(|b| {
+                    (b.folder_id.map(|f| self.lib.folder_path(f)).unwrap_or_default(), b.position, b.added_at, b.id)
+                })
+            }
+        }
+        list
+    }
+
+    fn matches(&self, b: &Bookmark, q: &str) -> bool {
+        b.title.to_lowercase().contains(q)
+            || b.url.to_lowercase().contains(q)
+            || b.notes.to_lowercase().contains(q)
+            || b.tag_ids.iter().any(|t| self.lib.tag(*t).is_some_and(|t| t.name.to_lowercase().contains(q)))
+    }
+
+    fn view_title(&self) -> String {
+        if !self.search.trim().is_empty() {
+            return "Search results".into();
+        }
+        match self.view {
+            View::All => "All bookmarks".into(),
+            View::Recent => "Recently added".into(),
+            View::ReadLater => "Read later".into(),
+            View::Unsorted => "Unsorted".into(),
+            View::Folder(id) => self.lib.folder(id).map(|f| f.name.clone()).unwrap_or_default(),
+            View::Tag(id) => self.lib.tag(id).map(|t| format!("Tagged \u{201C}{}\u{201D}", t.name)).unwrap_or_default(),
+            View::Duplicates => "Duplicates".into(),
+            View::Trash => "Trash".into(),
+            View::Links => match self.problem_filter {
+                ProblemFilter::All => "Link problems".into(),
+                ProblemFilter::Works => "Working links".into(),
+                ProblemFilter::NotChecked => "Links not checked yet".into(),
+                f => format!("{} links", f.label()),
+            },
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Sidebar
+    // ---------------------------------------------------------------------
+
+    fn sidebar(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+            ui.painter().rect_filled(rect, CornerRadius::same(7), theme::p().accent);
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "M", theme::semibold(14.0), Color32::WHITE);
+            ui.label(RichText::new("MoBe Bookmarks").font(theme::semibold(16.0)).color(theme::p().text));
+        });
+        ui.add_space(14.0);
+
+        let searching = !self.search.trim().is_empty();
+        let unread = self.lib.bookmarks.iter().filter(|b| b.read_state == ReadState::Unread).count();
+        let unsorted = self.lib.bookmarks.iter().filter(|b| b.folder_id.is_none()).count();
+        let drag = egui::DragAndDrop::payload::<Drag>(ui.ctx());
+        let dragging_bookmarks = matches!(drag.as_deref(), Some(Drag::Bookmarks(_)));
+
+        let mut nav = |ui: &mut Ui, icon: Icon, label: &str, count: usize, view: View, target: Option<DropTarget>| {
+            let drop_ok = target.is_some_and(|t| self.accepts(drag.as_deref(), t));
+            let r = widgets::nav_item(
+                ui,
+                NavItem {
+                    icon,
+                    label,
+                    count: Some(count),
+                    selected: !searching && self.view == view,
+                    indent: 0.0,
+                    chevron: None,
+                    danger: false,
+                    drop_ok,
+                },
+            );
+            if r.row.clicked() {
+                actions.push(Action::Show(view));
+            }
+            if let Some(t) = target {
+                self.handle_drop(&r.row, t, actions);
+            }
+        };
+        nav(ui, Icon::Bookmark, "All bookmarks", self.lib.bookmarks.len(), View::All, None);
+        let since = self.recent.since();
+        let recent = self.lib.bookmarks.iter().filter(|b| b.added_at >= since).count();
+        nav(ui, Icon::Calendar, "Recently added", recent, View::Recent, None);
+        nav(ui, Icon::Clock, "Read later", unread, View::ReadLater, Some(DropTarget::ReadLater));
+        if unsorted > 0 || self.view == View::Unsorted || dragging_bookmarks {
+            nav(ui, Icon::Inbox, "Unsorted", unsorted, View::Unsorted, Some(DropTarget::Unsorted));
+        }
+        let extra_copies: usize = self.lib.duplicate_groups().values().map(|ids| ids.len() - 1).sum();
+        if extra_copies > 0 || self.view == View::Duplicates {
+            nav(ui, Icon::Copies, "Duplicates", extra_copies, View::Duplicates, None);
+        }
+        let problems = self.lib.bookmarks.iter().filter(|b| b.link_status.is_problem()).count();
+        let any_checked = self.lib.bookmarks.iter().any(|b| b.link_status != LinkStatus::Unchecked);
+        if problems > 0 || any_checked || self.view == View::Links || self.checker.is_some() {
+            nav(ui, Icon::Unlink, "Link check", problems, View::Links, None);
+        }
+        nav(ui, Icon::Trash, "Trash", self.lib.trash_bookmarks.len(), View::Trash, Some(DropTarget::Trash));
+
+        let footer_h = 144.0;
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .max_height((ui.available_height() - footer_h).max(60.0))
+            .show(ui, |ui| {
+                let top_ok = self.accepts(drag.as_deref(), DropTarget::TopLevel);
+                let label = if top_ok { "Folders  \u{2014}  drop here for top level" } else { "Folders" };
+                let header = widgets::section_header(ui, label, Some("New folder"), top_ok);
+                if header.add.is_some_and(|a| a.clicked()) {
+                    actions.push(Action::NewFolder(None));
+                }
+                self.handle_drop(&header.row, DropTarget::TopLevel, actions);
+
+                let counts = self.lib.folder_counts();
+                if self.lib.folders.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("No folders yet").size(13.0).color(theme::p().text_3));
+                    });
+                }
+                self.folder_rows(ui, None, 0, &counts, searching, drag.as_deref(), actions);
+
+                let header = widgets::section_header(ui, "Tags", Some("New tag"), false);
+                if header.add.is_some_and(|a| a.clicked()) {
+                    actions.push(Action::NewTag);
+                }
+                Frame::new().inner_margin(Margin { left: 10, right: 4, top: 2, bottom: 0 }).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 6.0);
+                        if self.lib.tags.is_empty() {
+                            ui.label(RichText::new("No tags yet").size(13.0).color(theme::p().text_3));
+                        }
+                        for tag in &self.lib.tags {
+                            let (bg, fg) = theme::tag_colors(tag.color);
+                            let selected = !searching && self.view == View::Tag(tag.id);
+                            let drop_ok = self.accepts(drag.as_deref(), DropTarget::Tag(tag.id));
+                            let r = widgets::pill_ex(ui, &tag.name, bg, fg, selected, drop_ok);
+                            if r.clicked() {
+                                actions.push(Action::Show(View::Tag(tag.id)));
+                            }
+                            self.handle_drop(&r, DropTarget::Tag(tag.id), actions);
+                            r.context_menu(|ui| {
+                                if ui.button("Edit tag…").clicked() {
+                                    actions.push(Action::EditTag(tag.id));
+                                }
+                                if ui.button("Delete tag…").clicked() {
+                                    actions.push(Action::AskDeleteTag(tag.id));
+                                }
+                            });
+                        }
+                    })
+                });
+                ui.add_space(12.0);
+            });
+
+        // Footer
+        ui.separator();
+        let r = widgets::nav_item(
+            ui,
+            NavItem {
+                icon: Icon::Import,
+                label: "Import bookmarks…",
+                count: None,
+                selected: false,
+                indent: -18.0,
+                chevron: None,
+                danger: false,
+                drop_ok: false,
+            },
+        );
+        if r.row.on_hover_text("From Opera, Chrome, Edge, Firefox… or an HTML file").clicked() {
+            actions.push(Action::OpenImport);
+        }
+        let r = widgets::nav_item(
+            ui,
+            NavItem {
+                icon: Icon::Export,
+                label: "Export & backups…",
+                count: None,
+                selected: false,
+                indent: -18.0,
+                chevron: None,
+                danger: false,
+                drop_ok: false,
+            },
+        );
+        if r.row.on_hover_text("Save your bookmarks to a file, or restore a backup").clicked() {
+            actions.push(Action::OpenBackups);
+        }
+        let r = widgets::nav_item(
+            ui,
+            NavItem {
+                icon: Icon::Browser,
+                label: "Browser extension…",
+                count: None,
+                selected: false,
+                indent: -18.0,
+                chevron: None,
+                danger: false,
+                drop_ok: false,
+            },
+        );
+        if r.row.on_hover_text("Save pages straight from Opera, Chrome or Edge").clicked() {
+            actions.push(Action::OpenBrowser);
+        }
+        let r = widgets::nav_item(
+            ui,
+            NavItem {
+                icon: Icon::Theme,
+                label: self.theme_choice.label(),
+                count: None,
+                selected: false,
+                indent: -18.0,
+                chevron: None,
+                danger: false,
+                drop_ok: false,
+            },
+        );
+        if r.row.on_hover_text("Click to switch: same as Windows → light → dark").clicked() {
+            actions.push(Action::CycleTheme);
+        }
+    }
+
+    /// Whether `target` would accept what is being dragged.
+    fn accepts(&self, drag: Option<&Drag>, target: DropTarget) -> bool {
+        match (drag, target) {
+            (Some(Drag::Bookmarks(ids)), DropTarget::Folder(f)) => {
+                ids.iter().any(|id| self.lib.bookmark(*id).is_some_and(|b| b.folder_id != Some(f)))
+            }
+            (Some(Drag::Bookmarks(ids)), DropTarget::Unsorted) => {
+                ids.iter().any(|id| self.lib.bookmark(*id).is_some_and(|b| b.folder_id.is_some()))
+            }
+            (Some(Drag::Bookmarks(_)), DropTarget::ReadLater | DropTarget::Trash | DropTarget::Tag(_)) => true,
+            (Some(Drag::Folder(src)), DropTarget::Folder(dst)) => {
+                *src != dst
+                    && !self.lib.descendants(*src).contains(&dst)
+                    && self.lib.folder(*src).is_some_and(|f| f.parent_id != Some(dst))
+            }
+            (Some(Drag::Folder(src)), DropTarget::TopLevel) => {
+                self.lib.folder(*src).is_some_and(|f| f.parent_id.is_some())
+            }
+            (Some(Drag::Folder(_)), DropTarget::Trash) => true,
+            _ => false,
+        }
+    }
+
+    /// Turns a drop on `resp` into the matching action.
+    fn handle_drop(&self, resp: &egui::Response, target: DropTarget, actions: &mut Vec<Action>) {
+        let Some(payload) = resp.dnd_hover_payload::<Drag>() else { return };
+        if !self.accepts(Some(&payload), target) {
+            return;
+        }
+        let Some(payload) = resp.dnd_release_payload::<Drag>() else { return };
+        let action = match (payload.as_ref().clone(), target) {
+            (Drag::Bookmarks(ids), DropTarget::Folder(f)) => Action::Move(ids, Some(f)),
+            (Drag::Bookmarks(ids), DropTarget::Unsorted) => Action::Move(ids, None),
+            (Drag::Bookmarks(ids), DropTarget::ReadLater) => Action::SetReadState(ids, ReadState::Unread),
+            (Drag::Bookmarks(ids), DropTarget::Trash) => Action::TrashMany(ids),
+            (Drag::Bookmarks(ids), DropTarget::Tag(t)) => Action::TagMany(ids, t),
+            (Drag::Folder(src), DropTarget::Folder(dst)) => Action::MoveFolder(src, Some(dst)),
+            (Drag::Folder(src), DropTarget::TopLevel) => Action::MoveFolder(src, None),
+            (Drag::Folder(src), DropTarget::Trash) => Action::AskDeleteFolder(src),
+            _ => return,
+        };
+        actions.push(action);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn folder_rows(
+        &self,
+        ui: &mut Ui,
+        parent: Option<Id>,
+        depth: usize,
+        counts: &std::collections::HashMap<Id, usize>,
+        searching: bool,
+        drag: Option<&Drag>,
+        actions: &mut Vec<Action>,
+    ) {
+        for folder in self.lib.children(parent) {
+            let has_children = self.lib.folders.iter().any(|f| f.parent_id == Some(folder.id));
+            let expanded = self.expanded.contains(&folder.id);
+            let target = DropTarget::Folder(folder.id);
+            let r = widgets::nav_item(
+                ui,
+                NavItem {
+                    icon: if expanded && has_children { Icon::FolderOpen } else { Icon::Folder },
+                    label: &folder.name,
+                    count: counts.get(&folder.id).copied(),
+                    selected: !searching && self.view == View::Folder(folder.id),
+                    indent: depth as f32 * 14.0,
+                    chevron: has_children.then_some(expanded),
+                    danger: false,
+                    drop_ok: self.accepts(drag, target),
+                },
+            );
+            if r.row.drag_started() {
+                r.row.dnd_set_drag_payload(Drag::Folder(folder.id));
+            }
+            self.handle_drop(&r.row, target, actions);
+            if r.chevron_clicked || (r.row.double_clicked() && has_children) {
+                actions.push(Action::ToggleExpanded(folder.id));
+            } else if r.row.clicked() {
+                actions.push(Action::Show(View::Folder(folder.id)));
+            }
+            r.row.context_menu(|ui| {
+                if ui.button("New subfolder…").clicked() {
+                    actions.push(Action::NewFolder(Some(folder.id)));
+                }
+                if ui.button("Rename…").clicked() {
+                    actions.push(Action::RenameFolder(folder.id));
+                }
+                if folder.parent_id.is_some() && ui.button("Move to top level").clicked() {
+                    actions.push(Action::MoveFolder(folder.id, None));
+                }
+                ui.separator();
+                if ui.button("Delete folder…").clicked() {
+                    actions.push(Action::AskDeleteFolder(folder.id));
+                }
+            });
+            if has_children && expanded {
+                self.folder_rows(ui, Some(folder.id), depth + 1, counts, searching, drag, actions);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Main area
+    // ---------------------------------------------------------------------
+
+    fn main_area(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        // Search bar + add button
+        ui.horizontal(|ui| {
+            let button_w = 150.0;
+            let w = (ui.available_width() - button_w - 12.0).max(200.0);
+            let search =
+                widgets::text_field(ui, &mut self.search, "🔍  Search titles, links, notes and tags   (Ctrl+F)", w);
+            if self.focus_search {
+                search.request_focus();
+                self.focus_search = false;
+            }
+            if search.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.search.clear();
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::primary_button(ui, "+  Add bookmark").on_hover_text("Ctrl+N").clicked() {
+                    actions.push(Action::AddBookmark);
+                }
+            });
+        });
+        ui.add_space(14.0);
+        if self.checker.is_some() {
+            self.check_progress(ui, actions);
+            ui.add_space(10.0);
+        } else {
+            ui.add_space(6.0);
+        }
+
+        let count = self.visible_bookmarks().len();
+
+        // Title row
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(self.view_title()).font(theme::semibold(22.0)).color(theme::p().text));
+                let mut sub = match count {
+                    1 => "1 bookmark".to_string(),
+                    n => format!("{n} bookmarks"),
+                };
+                if let (View::Folder(id), true) = (self.view, self.search.trim().is_empty())
+                    && self.lib.folder(id).is_some_and(|f| f.parent_id.is_some())
+                {
+                    sub = format!("{}  ·  {sub}", self.lib.folder_path(id));
+                }
+                if self.view == View::Recent && self.search.trim().is_empty() {
+                    sub = match self.recent {
+                        RecentPeriod::Today => format!("{sub} added today"),
+                        p => format!("{sub} added in the {}", p.label().to_lowercase()),
+                    };
+                }
+                if self.view == View::Duplicates && self.search.trim().is_empty() && count > 0 {
+                    sub = format!("{sub} saved more than once. Delete the copies you don\u{2019}t need.");
+                }
+                if self.view == View::Trash && self.search.trim().is_empty() {
+                    sub = self.trash_summary();
+                }
+                if self.sort == Sort::Custom
+                    && self.search.trim().is_empty()
+                    && matches!(self.view, View::Folder(_) | View::Unsorted)
+                    && count > 1
+                {
+                    sub = format!("{sub}  ·  drag bookmarks up or down to arrange them");
+                }
+                if self.selected.len() > 1 && self.view != View::Trash {
+                    sub = format!(
+                        "{} selected  ·  drag them to a folder, or right-click for options  ·  Esc to clear",
+                        self.selected.len()
+                    );
+                }
+                ui.label(RichText::new(sub).size(13.0).color(theme::p().text_2));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let in_trash = self.view == View::Trash && self.search.trim().is_empty();
+                let trash_has_items = !self.lib.trash_bookmarks.is_empty() || !self.lib.trash_folders.is_empty();
+                if in_trash && trash_has_items && widgets::ghost_button(ui, "Empty Trash…").clicked() {
+                    actions.push(Action::AskDeleteForever(DeleteTarget::EmptyTrash));
+                }
+                if self.view == View::Unsorted && self.search.trim().is_empty() && count > 0 {
+                    if widgets::ghost_button(ui, "Move all to Trash…")
+                        .on_hover_text("Move every bookmark that isn\u{2019}t in a folder to the Trash")
+                        .clicked()
+                    {
+                        actions.push(Action::AskDeleteUnsorted);
+                    }
+                    ui.add_space(4.0);
+                }
+                if self.view == View::Links && self.search.trim().is_empty() {
+                    egui::ComboBox::from_id_salt("problem_filter")
+                        .selected_text(self.problem_filter.label())
+                        .width(140.0)
+                        .show_ui(ui, |ui| {
+                            for f in [
+                                ProblemFilter::All,
+                                ProblemFilter::Broken,
+                                ProblemFilter::Moved,
+                                ProblemFilter::Uncertain,
+                                ProblemFilter::Works,
+                                ProblemFilter::NotChecked,
+                            ] {
+                                ui.selectable_value(&mut self.problem_filter, f, f.label());
+                            }
+                        });
+                    let moved: Vec<Id> = self
+                        .lib
+                        .bookmarks
+                        .iter()
+                        .filter(|b| b.link_status == LinkStatus::Moved && b.final_url.is_some())
+                        .map(|b| b.id)
+                        .collect();
+                    if !moved.is_empty() {
+                        ui.add_space(4.0);
+                        if widgets::ghost_button(ui, &format!("Use new addresses ({})", moved.len()))
+                            .on_hover_text("Replace each moved link with the address it now leads to")
+                            .clicked()
+                        {
+                            actions.push(Action::UseNewAddress(moved));
+                        }
+                    }
+                }
+                if self.view != View::Trash && self.checker.is_none() && count > 0 {
+                    ui.add_space(4.0);
+                    let targets = if self.selected.len() > 1 { self.selected_in_order() } else { self.visible_ids() };
+                    let label = if targets.len() == 1 {
+                        "Check link".to_string()
+                    } else {
+                        format!("Check {} links", targets.len())
+                    };
+                    if widgets::ghost_button(ui, &label)
+                        .on_hover_text("Find links that are broken or have moved")
+                        .clicked()
+                    {
+                        actions.push(Action::CheckLinks(targets));
+                    }
+                }
+                // Duplicates are always grouped, so sorting doesn't apply there.
+                if self.view == View::Recent && self.search.trim().is_empty() {
+                    egui::ComboBox::from_id_salt("recent_period")
+                        .selected_text(self.recent.label())
+                        .width(130.0)
+                        .show_ui(ui, |ui| {
+                            for p in RecentPeriod::ALL {
+                                if ui.selectable_value(&mut self.recent, p, p.label()).changed() {
+                                    let _ = self.db.set_setting("recent", p.key());
+                                }
+                            }
+                        });
+                }
+                if !matches!(self.view, View::Duplicates | View::Trash | View::Links | View::Recent)
+                    || !self.search.trim().is_empty()
+                {
+                    egui::ComboBox::from_id_salt("sort").selected_text(self.sort.label()).width(130.0).show_ui(
+                        ui,
+                        |ui| {
+                            for s in [Sort::Newest, Sort::Oldest, Sort::Title, Sort::Custom] {
+                                if ui.selectable_value(&mut self.sort, s, s.label()).changed() {
+                                    let _ = self.db.set_setting("sort", s.key());
+                                }
+                            }
+                        },
+                    );
+                }
+                if self.view == View::ReadLater && self.search.trim().is_empty() {
+                    ui.add_space(8.0);
+                    widgets::checkbox(ui, &mut self.show_read, "Show read");
+                }
+            });
+        });
+        ui.add_space(12.0);
+
+        if self.view == View::Trash && self.search.trim().is_empty() {
+            self.trash_list(ui, actions);
+            return;
+        }
+        let list = self.visible_bookmarks();
+        if list.is_empty() {
+            self.empty_state(ui, actions);
+            return;
+        }
+
+        let ids: Vec<Id> = list.iter().map(|b| b.id).collect();
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let grouped = self.view == View::Duplicates && self.search.trim().is_empty();
+            let by_day = self.view == View::Recent && self.search.trim().is_empty();
+            let day_counts: std::collections::HashMap<String, usize> = if by_day {
+                let mut counts = std::collections::HashMap::new();
+                for b in ids.iter().filter_map(|id| self.lib.bookmark(*id)) {
+                    *counts.entry(day_label(b.added_at)).or_insert(0) += 1;
+                }
+                counts
+            } else {
+                Default::default()
+            };
+            let mut last_key = String::new();
+            let mut last_day = String::new();
+            for id in ids {
+                if let Some(b) = self.lib.bookmark(id) {
+                    if by_day {
+                        let day = day_label(b.added_at);
+                        if day != last_day {
+                            if !last_day.is_empty() {
+                                ui.add_space(10.0);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.add_space(12.0);
+                                ui.label(RichText::new(&day).font(theme::semibold(13.0)).color(theme::p().text));
+                                let n = day_counts.get(&day).copied().unwrap_or(0);
+                                ui.label(RichText::new(count_label(n)).size(12.5).color(theme::p().text_3));
+                            });
+                            ui.add_space(4.0);
+                            last_day = day;
+                        }
+                    }
+                    if grouped {
+                        // A little space between each group of copies.
+                        let key = db::url_key(&b.url);
+                        if !last_key.is_empty() && key != last_key {
+                            ui.add_space(12.0);
+                        }
+                        last_key = key;
+                    }
+                    self.bookmark_row(ui, b, actions);
+                }
+            }
+            ui.add_space(16.0);
+        });
+    }
+
+    fn empty_state(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        ui.add_space(60.0);
+        ui.vertical_centered(|ui| {
+            let (title, hint) = if !self.search.trim().is_empty() {
+                ("No matches", "Try a different word, or clear the search with Esc.")
+            } else {
+                match self.view {
+                    View::ReadLater => (
+                        "Your reading list is empty",
+                        "Right-click a bookmark and choose \u{201C}Add to reading list\u{201D}.",
+                    ),
+                    View::Tag(_) => ("Nothing has this tag yet", "Edit a bookmark to add tags to it."),
+                    View::Recent if self.recent == RecentPeriod::Today => {
+                        ("Nothing added today", "Choose a longer period above, or add a bookmark.")
+                    }
+                    View::Recent => ("Nothing added lately", "Choose a longer period above, or add a bookmark."),
+                    View::Duplicates => ("No duplicates", "Every link is saved only once."),
+                    View::Links if self.problem_filter == ProblemFilter::Works => {
+                        ("No working links yet", "Links that answer normally will show up here after a check.")
+                    }
+                    View::Links if self.problem_filter == ProblemFilter::NotChecked => {
+                        ("Every link has been checked", "New bookmarks will show up here until their next check.")
+                    }
+                    View::Links if self.checker.is_some() => {
+                        ("No problems found so far", "The check is still running.")
+                    }
+                    View::Links => (
+                        "No link problems",
+                        "Use \u{201C}Check links\u{201D} in any folder or list to look for broken or moved links.",
+                    ),
+                    _ => ("No bookmarks here yet", "Add one with the button above, or press Ctrl+N."),
+                }
+            };
+            ui.label(RichText::new(title).font(theme::semibold(16.0)).color(theme::p().text));
+            ui.add_space(4.0);
+            ui.label(RichText::new(hint).size(13.0).color(theme::p().text_2));
+            if self.view == View::Links && self.checker.is_none() && !self.lib.bookmarks.is_empty() {
+                ui.add_space(14.0);
+                if widgets::ghost_button(ui, &format!("Check all {} links", self.lib.bookmarks.len())).clicked() {
+                    actions.push(Action::CheckLinks(self.lib.bookmarks.iter().map(|b| b.id).collect()));
+                }
+            }
+            if self.search.trim().is_empty()
+                && !matches!(self.view, View::ReadLater | View::Tag(_) | View::Duplicates | View::Links)
+            {
+                ui.add_space(14.0);
+                if widgets::ghost_button(ui, "+  Add bookmark").clicked() {
+                    actions.push(Action::AddBookmark);
+                }
+                if self.lib.bookmarks.is_empty() {
+                    ui.add_space(6.0);
+                    if widgets::ghost_button(ui, "Import from a browser…").clicked() {
+                        actions.push(Action::OpenImport);
+                    }
+                }
+            }
+        });
+    }
+
+    fn bookmark_row(&self, ui: &mut Ui, b: &Bookmark, actions: &mut Vec<Action>) {
+        let width = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 56.0), Sense::click_and_drag());
+        let selected = self.selected.contains(&b.id);
+        let drag = egui::DragAndDrop::payload::<Drag>(ui.ctx());
+        // Dropping other bookmarks onto this one puts them all in a new folder. In custom order,
+        // dropping on the top or bottom edge places them before or after it instead.
+        let over =
+            resp.contains_pointer() && matches!(drag.as_deref(), Some(Drag::Bookmarks(ids)) if !ids.contains(&b.id));
+        let reorder = self.sort == Sort::Custom
+            && self.search.trim().is_empty()
+            && !matches!(self.view, View::Links | View::Duplicates | View::Trash);
+        let zone = if over && reorder {
+            let y = ui.ctx().pointer_latest_pos().map(|p| (p.y - rect.top()) / rect.height()).unwrap_or(0.5);
+            if y < 0.3 {
+                Some(false)
+            } else if y > 0.7 {
+                Some(true)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let merge_hover = over && zone.is_none();
+        // contains_pointer, not hovered: the row stops counting as "hovered" while a button
+        // inside it has the mouse, which would make the buttons disappear under the pointer.
+        let hovered = (resp.contains_pointer() && drag.is_none()) || resp.context_menu_opened();
+        let being_dragged = matches!(drag.as_deref(), Some(Drag::Bookmarks(ids)) if ids.contains(&b.id));
+
+        let bg = if merge_hover {
+            theme::p().accent_bg
+        } else if selected {
+            widgets::blend(theme::p().accent_bg, theme::p().app_bg, 0.35)
+        } else if hovered {
+            theme::p().row_hover
+        } else {
+            Color32::TRANSPARENT
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(10), bg);
+        if let Some(after) = zone {
+            // Insertion line between rows.
+            let y = if after { rect.bottom() + 1.0 } else { rect.top() - 1.0 };
+            let x0 = rect.left() + 6.0;
+            ui.painter().line_segment(
+                [Pos2::new(x0, y), Pos2::new(rect.right() - 6.0, y)],
+                Stroke::new(2.5, theme::p().accent),
+            );
+            ui.painter().circle_filled(Pos2::new(x0, y), 4.0, theme::p().accent);
+        } else if merge_hover {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(10),
+                Stroke::new(1.5, theme::p().accent),
+                StrokeKind::Inside,
+            );
+        } else if selected {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(10),
+                Stroke::new(1.0, theme::p().accent_bg),
+                StrokeKind::Inside,
+            );
+        }
+
+        // Letter tile
+        let domain = db::domain_of(&b.url);
+        let (tbg, tfg) = theme::domain_colors(&domain);
+        let tile = Rect::from_min_size(Pos2::new(rect.left() + 12.0, rect.center().y - 17.0), Vec2::splat(34.0));
+        let icon = if self.show_icons { self.icons.borrow_mut().texture(ui.ctx(), &domain) } else { None };
+        match icon {
+            Some(tex) => icons::paint_icon_tile(ui.painter(), tile, &tex),
+            None => widgets::paint_letter_tile(ui, tile, domain.chars().next().unwrap_or('?'), tbg, tfg),
+        }
+
+        // Right side: hover actions, then badges and tags (right to left)
+        let mut right = rect.right() - 10.0;
+        let mut open_clicked = false;
+        let mut edit_clicked = false;
+        for (icon, tip, clicked) in
+            [(Icon::Pencil, "Edit  (F2)", &mut edit_clicked), (Icon::External, "Open in browser", &mut open_clicked)]
+        {
+            let r = Rect::from_center_size(Pos2::new(right - 14.0, rect.center().y), Vec2::splat(28.0));
+            right -= 32.0;
+            if (hovered || (selected && self.selected.len() == 1)) && drag.is_none() {
+                let br = ui.interact(r, resp.id.with(tip), Sense::click()).on_hover_text(tip);
+                if br.hovered() {
+                    ui.painter().rect_filled(r, CornerRadius::same(6), theme::p().border);
+                }
+                widgets::paint_icon(
+                    ui.painter(),
+                    r.center(),
+                    icon,
+                    if br.hovered() { theme::p().text } else { theme::p().text_2 },
+                );
+                *clicked = br.on_hover_cursor(CursorIcon::PointingHand).clicked();
+            }
+        }
+        right -= 6.0;
+
+        let text_left = tile.right() + 14.0;
+        let min_text = 180.0;
+        let pill_h = 22.0;
+        let mut pills: Vec<(String, Color32, Color32)> = Vec::new();
+        if merge_hover {
+            pills.push(("Drop to make a folder with this".into(), theme::p().accent, Color32::WHITE));
+        }
+        match b.read_state {
+            ReadState::Unread => pills.push(("Read later".into(), theme::p().accent_bg, theme::p().accent_text)),
+            ReadState::Read => pills.push(("Read".into(), theme::p().field_bg, theme::p().text_2)),
+            ReadState::None => {}
+        }
+        match b.link_status {
+            LinkStatus::Broken => pills.insert(0, ("Broken".into(), theme::p().danger_bg, theme::p().danger)),
+            LinkStatus::Moved => pills.insert(0, ("Moved".into(), theme::p().warning_bg, theme::p().warning)),
+            LinkStatus::Uncertain => pills.insert(0, ("Uncertain".into(), theme::p().field_bg, theme::p().text_2)),
+            LinkStatus::Ok => pills.insert(0, ("\u{2713} Works".into(), theme::p().success_bg, theme::p().success)),
+            LinkStatus::Unchecked => {}
+        }
+        let mut tags: Vec<_> = b.tag_ids.iter().filter_map(|t| self.lib.tag(*t)).collect();
+        tags.sort_by_key(|t| t.name.to_lowercase());
+        for t in tags.iter().rev() {
+            let (bg, fg) = theme::tag_colors(t.color);
+            pills.push((t.name.clone(), bg, fg));
+        }
+        let mut hidden = 0;
+        for (text, bg, fg) in &pills {
+            let w = widgets::pill_width(ui, text);
+            if right - w < text_left + min_text {
+                hidden += 1;
+                continue;
+            }
+            let r = Rect::from_min_size(Pos2::new(right - w, rect.center().y - pill_h / 2.0), Vec2::new(w, pill_h));
+            widgets::paint_pill(ui, r, text, *bg, *fg, false);
+            right -= w + 6.0;
+        }
+        if hidden > 0 {
+            let t = format!("+{hidden}");
+            let w = widgets::pill_width(ui, &t);
+            let r = Rect::from_min_size(Pos2::new(right - w, rect.center().y - pill_h / 2.0), Vec2::new(w, pill_h));
+            widgets::paint_pill(ui, r, &t, theme::p().field_bg, theme::p().text_2, false);
+            right -= w + 6.0;
+        }
+
+        // Title and second line
+        let text_w = right - text_left - 8.0;
+        let title_color = if being_dragged { theme::p().text_3 } else { theme::p().text };
+        let title = widgets::truncated(ui, &b.title, FontId::proportional(14.5), title_color, text_w);
+        let mut second = domain.clone();
+        let show_folder =
+            !matches!(self.view, View::Folder(id) if b.folder_id == Some(id)) || !self.search.trim().is_empty();
+        if show_folder && let Some(f) = b.folder_id {
+            second = format!("{second}   ·   {}", self.lib.folder_path(f));
+        }
+        if !b.notes.trim().is_empty() {
+            second = format!("{second}   ·   {}", b.notes.lines().next().unwrap_or(""));
+        }
+        let sub = widgets::truncated(ui, &second, FontId::proportional(12.5), theme::p().text_3, text_w);
+        let total_h = title.size().y + 2.0 + sub.size().y;
+        let top = rect.center().y - total_h / 2.0;
+        let title_h = title.size().y;
+        ui.painter().galley(Pos2::new(text_left, top), title, title_color);
+        ui.painter().galley(Pos2::new(text_left, top + title_h + 2.0), sub, theme::p().text_3);
+
+        // Interactions
+        let resp = if drag.is_none() && self.dialog.is_none() {
+            let mut tip = b.url.clone();
+            if let (Some(detail), true) = (&b.check_detail, b.link_status != LinkStatus::Unchecked) {
+                tip += &format!("\n{detail}");
+                if let Some(t) = b.last_checked.and_then(|t| chrono::DateTime::from_timestamp(t, 0)) {
+                    tip += &format!("  \u{00B7}  checked {}", t.with_timezone(&chrono::Local).format("%b %-d, %H:%M"));
+                }
+            }
+            resp.on_hover_text_at_pointer(tip)
+        } else {
+            resp
+        };
+        if resp.drag_started() {
+            // Dragging a selected row takes the whole selection along.
+            let ids = if selected { self.selected_in_order() } else { vec![b.id] };
+            if !selected {
+                actions.push(Action::Select { id: b.id, ctrl: false, shift: false });
+            }
+            resp.dnd_set_drag_payload(Drag::Bookmarks(ids));
+        }
+        if let Some(payload) = resp.dnd_release_payload::<Drag>()
+            && let Drag::Bookmarks(ids) = payload.as_ref()
+            && !ids.contains(&b.id)
+        {
+            match zone {
+                Some(after) => actions.push(Action::Reorder { target: b.id, after, ids: ids.clone() }),
+                None => actions.push(Action::AskMerge { target: b.id, dragged: ids.clone() }),
+            }
+        }
+        if open_clicked || resp.double_clicked() {
+            actions.push(Action::Open(b.id));
+        } else if edit_clicked {
+            actions.push(Action::EditBookmark(b.id));
+        } else if resp.clicked() {
+            let m = ui.input(|i| i.modifiers);
+            actions.push(Action::Select { id: b.id, ctrl: m.command, shift: m.shift });
+        }
+        if resp.secondary_clicked() && !selected {
+            actions.push(Action::Select { id: b.id, ctrl: false, shift: false });
+        }
+        // With several selected, the menu acts on all of them.
+        let targets = if selected && self.selected.len() > 1 { self.selected_in_order() } else { vec![b.id] };
+        resp.context_menu(|ui| {
+            if targets.len() > 1 {
+                self.multi_menu(ui, &targets, actions);
+            } else {
+                self.bookmark_menu(ui, b, actions);
+            }
+        });
+    }
+
+    fn visible_ids(&self) -> Vec<Id> {
+        self.visible_bookmarks().iter().map(|b| b.id).collect()
+    }
+
+    /// The selected bookmarks, in the order they appear in the list.
+    fn selected_in_order(&self) -> Vec<Id> {
+        let mut ids: Vec<Id> =
+            self.visible_bookmarks().iter().map(|b| b.id).filter(|id| self.selected.contains(id)).collect();
+        // Selected rows that are no longer visible (e.g. after a search) still come along.
+        for id in &self.selected {
+            if !ids.contains(id) && self.lib.bookmark(*id).is_some() {
+                ids.push(*id);
+            }
+        }
+        ids
+    }
+
+    fn move_to_menu(&self, ui: &mut Ui, ids: &[Id], current: Option<Option<Id>>, actions: &mut Vec<Action>) {
+        ui.set_min_width(180.0);
+        if ui.add_enabled(current != Some(None), egui::Button::new("Unsorted")).clicked() {
+            actions.push(Action::Move(ids.to_vec(), None));
+        }
+        for (depth, f) in self.lib.folder_tree() {
+            let label = format!("{}{}", "      ".repeat(depth), f.name);
+            if ui.add_enabled(current != Some(Some(f.id)), egui::Button::new(label)).clicked() {
+                actions.push(Action::Move(ids.to_vec(), Some(f.id)));
+            }
+        }
+    }
+
+    fn multi_menu(&self, ui: &mut Ui, ids: &[Id], actions: &mut Vec<Action>) {
+        ui.set_min_width(220.0);
+        let n = ids.len();
+        if ui.button(format!("Open {n} in browser")).clicked() {
+            actions.push(Action::OpenMany(ids.to_vec()));
+        }
+        ui.separator();
+        if ui.button(format!("Add {n} to reading list")).clicked() {
+            actions.push(Action::SetReadState(ids.to_vec(), ReadState::Unread));
+        }
+        if ui.button(format!("Mark {n} as read")).clicked() {
+            actions.push(Action::SetReadState(ids.to_vec(), ReadState::Read));
+        }
+        ui.menu_button(format!("Move {n} to"), |ui| self.move_to_menu(ui, ids, None, actions));
+        if !self.lib.tags.is_empty() {
+            ui.menu_button(format!("Tag {n} with"), |ui| {
+                for t in &self.lib.tags {
+                    if ui.button(&t.name).clicked() {
+                        actions.push(Action::TagMany(ids.to_vec(), t.id));
+                    }
+                }
+            });
+        }
+        if ui.button(format!("Put {n} in a new folder…")).clicked() {
+            actions.push(Action::AskMerge { target: ids[0], dragged: ids[1..].to_vec() });
+        }
+        ui.separator();
+        if self.checker.is_none() && ui.button(format!("Check {n} links")).clicked() {
+            actions.push(Action::CheckLinks(ids.to_vec()));
+        }
+        let moved: Vec<Id> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.lib.bookmark(*id).is_some_and(|b| b.link_status == LinkStatus::Moved))
+            .collect();
+        if !moved.is_empty() && ui.button(format!("Use new addresses ({})", moved.len())).clicked() {
+            actions.push(Action::UseNewAddress(moved));
+        }
+        let problems: Vec<Id> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.lib.bookmark(*id).is_some_and(|b| b.link_status.is_problem()))
+            .collect();
+        if !problems.is_empty() && ui.button(format!("Mark {} links as working", problems.len())).clicked() {
+            actions.push(Action::MarkLinksOk(problems));
+        }
+        ui.separator();
+        if ui.button(RichText::new(format!("Move {n} to Trash")).color(theme::p().danger)).clicked() {
+            actions.push(Action::TrashMany(ids.to_vec()));
+        }
+    }
+
+    fn bookmark_menu(&self, ui: &mut Ui, b: &Bookmark, actions: &mut Vec<Action>) {
+        ui.set_min_width(200.0);
+        if ui.button("Open in browser").clicked() {
+            actions.push(Action::Open(b.id));
+        }
+        if ui.button("Edit…").clicked() {
+            actions.push(Action::EditBookmark(b.id));
+        }
+        if ui.button("Copy link").clicked() {
+            actions.push(Action::CopyLink(b.id));
+        }
+        ui.separator();
+        match b.read_state {
+            ReadState::None => {
+                if ui.button("Add to reading list").clicked() {
+                    actions.push(Action::SetReadState(vec![b.id], ReadState::Unread));
+                }
+            }
+            ReadState::Unread => {
+                if ui.button("Mark as read").clicked() {
+                    actions.push(Action::SetReadState(vec![b.id], ReadState::Read));
+                }
+                if ui.button("Remove from reading list").clicked() {
+                    actions.push(Action::SetReadState(vec![b.id], ReadState::None));
+                }
+            }
+            ReadState::Read => {
+                if ui.button("Mark as unread").clicked() {
+                    actions.push(Action::SetReadState(vec![b.id], ReadState::Unread));
+                }
+                if ui.button("Remove from reading list").clicked() {
+                    actions.push(Action::SetReadState(vec![b.id], ReadState::None));
+                }
+            }
+        }
+        ui.menu_button("Move to", |ui| self.move_to_menu(ui, &[b.id], Some(b.folder_id), actions));
+        ui.separator();
+        if self.checker.is_none() && ui.button("Check link").clicked() {
+            actions.push(Action::CheckLinks(vec![b.id]));
+        }
+        if b.link_status == LinkStatus::Moved
+            && let Some(new) = &b.final_url
+            && ui.button("Use new address").on_hover_text(new).clicked()
+        {
+            actions.push(Action::UseNewAddress(vec![b.id]));
+        }
+        if matches!(b.link_status, LinkStatus::Broken | LinkStatus::Uncertain)
+            && ui.button("Open in the Wayback Machine").on_hover_text("See an archived copy of the page").clicked()
+        {
+            actions.push(Action::OpenArchive(b.id));
+        }
+        if b.link_status.is_problem() && ui.button("Mark link as working").clicked() {
+            actions.push(Action::MarkLinksOk(vec![b.id]));
+        }
+        ui.separator();
+        if ui.button(RichText::new("Move to Trash").color(theme::p().danger)).clicked() {
+            actions.push(Action::TrashMany(vec![b.id]));
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Actions
+    // ---------------------------------------------------------------------
+
+    fn apply(&mut self, ctx: &egui::Context, action: Action) {
+        match action {
+            Action::Show(view) => {
+                if self.view != view {
+                    self.selected.clear();
+                    self.anchor = None;
+                }
+                self.view = view;
+                self.search.clear();
+            }
+            Action::Select { id, ctrl, shift } => {
+                if shift && let Some(anchor) = self.anchor {
+                    // Select everything between the anchor and this row, in list order.
+                    let order: Vec<Id> = self.visible_bookmarks().iter().map(|b| b.id).collect();
+                    if let (Some(a), Some(b)) =
+                        (order.iter().position(|x| *x == anchor), order.iter().position(|x| *x == id))
+                    {
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        if !ctrl {
+                            self.selected.clear();
+                        }
+                        for x in &order[lo..=hi] {
+                            if !self.selected.contains(x) {
+                                self.selected.push(*x);
+                            }
+                        }
+                    }
+                } else if ctrl {
+                    if let Some(pos) = self.selected.iter().position(|x| *x == id) {
+                        self.selected.remove(pos);
+                    } else {
+                        self.selected.push(id);
+                    }
+                    self.anchor = Some(id);
+                } else {
+                    self.selected = vec![id];
+                    self.anchor = Some(id);
+                }
+            }
+            Action::SelectAll => {
+                self.selected = self.visible_bookmarks().iter().map(|b| b.id).collect();
+            }
+            Action::OpenMany(ids) => {
+                for id in ids {
+                    self.apply(ctx, Action::Open(id));
+                }
+            }
+            Action::TagMany(ids, tag) => {
+                let name = self.lib.tag(tag).map(|t| t.name.clone()).unwrap_or_default();
+                let r = self.db.add_tag_to(&ids, tag);
+                if self.write(r).is_some() {
+                    self.notify(format!("Tagged \u{201C}{name}\u{201D}  ·  {}", count_label(ids.len())));
+                }
+            }
+            Action::MoveFolder(id, parent) => {
+                let ok = self.lib.folder(id).is_some() && parent.is_none_or(|p| !self.lib.descendants(id).contains(&p));
+                if ok {
+                    let r = self.db.move_folder(id, parent);
+                    if self.write(r).is_some() {
+                        if let Some(p) = parent {
+                            self.expanded.insert(p);
+                        }
+                        let name = self.lib.folder(id).map(|f| f.name.clone()).unwrap_or_default();
+                        let to = parent.map(|p| self.lib.folder_path(p)).unwrap_or_else(|| "the top level".into());
+                        self.notify(format!("Moved \u{201C}{}\u{201D} to {to}", short(&name)));
+                    }
+                }
+            }
+            Action::Reorder { target, after, ids } => {
+                let Some(t) = self.lib.bookmark(target) else { return };
+                let folder = t.folder_id;
+                let mut siblings: Vec<&Bookmark> =
+                    self.lib.bookmarks.iter().filter(|b| b.folder_id == folder).collect();
+                siblings.sort_by_key(|b| (b.position, b.added_at, b.id));
+                let mut order: Vec<Id> = siblings.iter().map(|b| b.id).filter(|id| !ids.contains(id)).collect();
+                let at = order
+                    .iter()
+                    .position(|id| *id == target)
+                    .map(|i| if after { i + 1 } else { i })
+                    .unwrap_or(order.len());
+                for (k, id) in ids.iter().enumerate() {
+                    order.insert(at + k, *id);
+                }
+                let moved_in = ids.iter().any(|id| self.lib.bookmark(*id).is_some_and(|b| b.folder_id != folder));
+                let r = self.db.set_order(folder, &order);
+                if self.write(r).is_some() && moved_in {
+                    let name = folder.map(|f| self.lib.folder_path(f)).unwrap_or_else(|| "Unsorted".into());
+                    self.notify(format!("Moved to {name}"));
+                }
+            }
+            Action::AskMerge { target, dragged } => {
+                if self.lib.bookmark(target).is_some() {
+                    self.dialog = Some(Dialog::Merge {
+                        target,
+                        dragged,
+                        name: "New folder".into(),
+                        error: None,
+                        focus_first: true,
+                    });
+                }
+            }
+            Action::Open(id) => {
+                if let Some(b) = self.lib.bookmark(id)
+                    && let Err(e) = webbrowser::open(&b.url)
+                {
+                    self.notify_error(format!("Could not open the link: {e}"));
+                }
+            }
+            Action::CopyLink(id) => {
+                if let Some(b) = self.lib.bookmark(id) {
+                    ctx.copy_text(b.url.clone());
+                    self.notify("Link copied");
+                }
+            }
+            Action::AddBookmark => {
+                let folder_id = match self.view {
+                    View::Folder(id) if self.search.trim().is_empty() => Some(id),
+                    _ => None,
+                };
+                let tag_ids = match self.view {
+                    View::Tag(id) if self.search.trim().is_empty() => vec![id],
+                    _ => vec![],
+                };
+                // Pre-fill from the clipboard is not possible synchronously in egui; start empty.
+                self.dialog = Some(Dialog::Bookmark(BookmarkForm {
+                    id: None,
+                    url: String::new(),
+                    title: String::new(),
+                    notes: String::new(),
+                    folder_id,
+                    reading_list: self.view == View::ReadLater,
+                    original_read_state: ReadState::None,
+                    tag_ids,
+                    new_tag: String::new(),
+                    error: None,
+                    focus_first: true,
+                }));
+            }
+            Action::EditBookmark(id) => {
+                if let Some(b) = self.lib.bookmark(id) {
+                    self.dialog = Some(Dialog::Bookmark(BookmarkForm {
+                        id: Some(id),
+                        url: b.url.clone(),
+                        title: b.title.clone(),
+                        notes: b.notes.clone(),
+                        folder_id: b.folder_id,
+                        reading_list: b.read_state != ReadState::None,
+                        original_read_state: b.read_state,
+                        tag_ids: b.tag_ids.clone(),
+                        new_tag: String::new(),
+                        error: None,
+                        focus_first: true,
+                    }));
+                }
+            }
+            Action::TrashMany(ids) => {
+                let first =
+                    ids.first().and_then(|id| self.lib.bookmark(*id)).map(|b| b.title.clone()).unwrap_or_default();
+                let r = self.db.trash_bookmarks(&ids);
+                if let Some(receipt) = self.write(r) {
+                    let msg = if ids.len() == 1 {
+                        format!("\u{201C}{}\u{201D} moved to Trash", short(&first))
+                    } else {
+                        format!("{} moved to Trash", count_label(ids.len()))
+                    };
+                    self.notify_undo(msg, receipt);
+                }
+            }
+            Action::RestoreBookmark(id) => {
+                let r = self.db.restore_bookmark(id);
+                if self.write(r).is_some() {
+                    self.notify("Bookmark restored");
+                }
+            }
+            Action::RestoreFolder(id) => {
+                let n = self.lib.trash_folder_count(id);
+                let r = self.db.restore_folder(id);
+                if self.write(r).is_some() {
+                    self.expanded.insert(id);
+                    self.notify(if n == 0 {
+                        "Folder restored".to_string()
+                    } else {
+                        format!("Folder and {} restored", count_label(n))
+                    });
+                }
+            }
+            Action::AskDeleteForever(target) => {
+                let (title, message, confirm) = match target {
+                    DeleteTarget::BookmarkForever(id) => {
+                        let name = self
+                            .lib
+                            .trash_bookmarks
+                            .iter()
+                            .find(|b| b.id == id)
+                            .map(|b| b.title.clone())
+                            .unwrap_or_default();
+                        (
+                            "Delete forever?".to_string(),
+                            format!("\u{201C}{}\u{201D} will be deleted for good. This can\u{2019}t be undone.", name),
+                            "Delete forever".to_string(),
+                        )
+                    }
+                    DeleteTarget::FolderForever(id) => {
+                        let name = self.lib.folder_any(id).map(|f| f.name.clone()).unwrap_or_default();
+                        let n = self.lib.trash_folder_count(id);
+                        let inside = if n == 0 { String::new() } else { format!(" and the {} inside", count_label(n)) };
+                        (
+                            "Delete forever?".to_string(),
+                            format!(
+                                "The folder \u{201C}{name}\u{201D}{inside} will be deleted for good. This can\u{2019}t be undone."
+                            ),
+                            "Delete forever".to_string(),
+                        )
+                    }
+                    _ => {
+                        let n = self.lib.trash_bookmarks.len();
+                        let f = self.lib.trash_top_folders().len();
+                        let mut what = count_label(n);
+                        if f > 0 {
+                            what += &format!(
+                                " and {}",
+                                if f == 1 { "1 folder".to_string() } else { format!("{f} folders") }
+                            );
+                        }
+                        (
+                            "Empty the Trash?".to_string(),
+                            format!(
+                                "Everything in the Trash ({what}) will be deleted for good. This can\u{2019}t be undone."
+                            ),
+                            "Empty Trash".to_string(),
+                        )
+                    }
+                };
+                self.dialog = Some(Dialog::Confirm { title, message, confirm, target, alt: None });
+            }
+            Action::CheckLinks(ids) => self.start_check(ids),
+            Action::StopCheck => {
+                if let Some(c) = &self.checker {
+                    c.stop();
+                }
+            }
+            Action::UseNewAddress(ids) => {
+                let r = self.db.use_new_addresses(&ids);
+                if let Some(n) = self.write(r) {
+                    self.notify(if n == 1 { "Address updated".to_string() } else { format!("{n} addresses updated") });
+                }
+            }
+            Action::MarkLinksOk(ids) => {
+                let r = self.db.mark_links_ok(&ids);
+                if self.write(r).is_some() {
+                    self.notify(if ids.len() == 1 {
+                        "Marked as working".to_string()
+                    } else {
+                        format!("{} marked as working", count_label(ids.len()))
+                    });
+                }
+            }
+            Action::OpenArchive(id) => {
+                if let Some(b) = self.lib.bookmark(id) {
+                    let url = format!("https://web.archive.org/web/{}", b.url);
+                    if let Err(e) = webbrowser::open(&url) {
+                        self.notify_error(format!("Could not open the browser: {e}"));
+                    }
+                }
+            }
+            Action::Undo(receipt) => {
+                let r = self.db.undo_trash(&receipt);
+                if self.write(r).is_some() {
+                    self.notify("Restored");
+                }
+            }
+            Action::SetReadState(ids, state) => {
+                let r = self.db.set_read_state(&ids, state);
+                if self.write(r).is_some() {
+                    let what = match state {
+                        ReadState::Unread => "Added to reading list",
+                        ReadState::Read => "Marked as read",
+                        ReadState::None => "Removed from reading list",
+                    };
+                    self.notify(if ids.len() == 1 {
+                        what.to_string()
+                    } else {
+                        format!("{what}  ·  {}", count_label(ids.len()))
+                    });
+                }
+            }
+            Action::Move(ids, folder) => {
+                let r = self.db.move_bookmarks(&ids, folder);
+                if self.write(r).is_some() {
+                    let name = folder.map(|f| self.lib.folder_path(f)).unwrap_or_else(|| "Unsorted".into());
+                    if let Some(f) = folder {
+                        self.expanded.insert(f);
+                    }
+                    self.notify(if ids.len() == 1 {
+                        format!("Moved to {name}")
+                    } else {
+                        format!("{} moved to {name}", count_label(ids.len()))
+                    });
+                }
+            }
+            Action::NewFolder(parent) => {
+                if let Some(p) = parent {
+                    self.expanded.insert(p);
+                }
+                self.dialog =
+                    Some(Dialog::Folder { id: None, parent, name: String::new(), error: None, focus_first: true });
+            }
+            Action::RenameFolder(id) => {
+                if let Some(f) = self.lib.folder(id) {
+                    self.dialog = Some(Dialog::Folder {
+                        id: Some(id),
+                        parent: f.parent_id,
+                        name: f.name.clone(),
+                        error: None,
+                        focus_first: true,
+                    });
+                }
+            }
+            Action::AskDeleteFolder(id) => {
+                if let Some(f) = self.lib.folder(id) {
+                    let n = self.lib.folder_counts().get(&id).copied().unwrap_or(0);
+                    let name = f.name.clone();
+                    if n == 0 {
+                        // Nothing inside: no question needed, and it can be undone.
+                        let r = self.db.trash_folder(id, false);
+                        if let Some(receipt) = self.write(r) {
+                            self.notify_undo(
+                                format!("Folder \u{201C}{}\u{201D} moved to Trash", short(&name)),
+                                receipt,
+                            );
+                        }
+                    } else {
+                        let subs = self.lib.descendants(id).len() - 1;
+                        let mut what = format!("The folder \u{201C}{name}\u{201D}");
+                        if subs > 0 {
+                            what += &format!(" and its {subs} subfolder{}", if subs == 1 { "" } else { "s" });
+                        }
+                        let count = count_label(n);
+                        self.dialog = Some(Dialog::Confirm {
+                            title: "Delete folder?".into(),
+                            message: format!(
+                                "{what} contain{} {count}. Move them to the Trash too, or keep them and move them \
+                                 to Unsorted?",
+                                if subs == 0 { "s" } else { "" }
+                            ),
+                            confirm: format!("Move folder and {count} to Trash"),
+                            target: DeleteTarget::TrashFolder { id, keep_bookmarks: false },
+                            alt: Some((
+                                "Keep bookmarks".into(),
+                                DeleteTarget::TrashFolder { id, keep_bookmarks: true },
+                            )),
+                        });
+                    }
+                }
+            }
+            Action::AskDeleteUnsorted => {
+                let n = self.lib.bookmarks.iter().filter(|b| b.folder_id.is_none()).count();
+                if n > 0 {
+                    let count = count_label(n);
+                    self.dialog = Some(Dialog::Confirm {
+                        title: "Move all unsorted bookmarks to the Trash?".into(),
+                        message: format!(
+                            "The {count} in Unsorted (not in any folder) will be moved to the Trash, \
+                             where you can still restore them."
+                        ),
+                        confirm: format!("Move {count} to Trash"),
+                        target: DeleteTarget::TrashUnsorted,
+                        alt: None,
+                    });
+                }
+            }
+            Action::NewTag => {
+                let color = self.lib.tags.len() % theme::TAG_COLOR_COUNT;
+                self.dialog =
+                    Some(Dialog::Tag { id: None, name: String::new(), color, error: None, focus_first: true });
+            }
+            Action::EditTag(id) => {
+                if let Some(t) = self.lib.tag(id) {
+                    self.dialog = Some(Dialog::Tag {
+                        id: Some(id),
+                        name: t.name.clone(),
+                        color: t.color,
+                        error: None,
+                        focus_first: true,
+                    });
+                }
+            }
+            Action::AskDeleteTag(id) => {
+                if let Some(t) = self.lib.tag(id) {
+                    let n = self.lib.bookmarks.iter().filter(|b| b.tag_ids.contains(&id)).count();
+                    let mut message = format!("The tag \u{201C}{}\u{201D} will be deleted.", t.name);
+                    if n > 0 {
+                        message += &format!(
+                            " It will be removed from {n} bookmark{}; the bookmarks themselves are kept.",
+                            if n == 1 { "" } else { "s" }
+                        );
+                    }
+                    self.dialog = Some(Dialog::Confirm {
+                        title: "Delete tag?".into(),
+                        message,
+                        confirm: "Delete".into(),
+                        target: DeleteTarget::Tag(id),
+                        alt: None,
+                    });
+                }
+            }
+            Action::ToggleExpanded(id) => {
+                if !self.expanded.remove(&id) {
+                    self.expanded.insert(id);
+                }
+            }
+            Action::OpenBrowser => {
+                self.dialog = Some(Dialog::Browser(Box::new(browser_ui::BrowserState::open())));
+            }
+            Action::OpenBackups => {
+                self.dialog = Some(Dialog::Backups(Box::new(backup_ui::BackupsState::open(self))));
+            }
+            Action::CycleTheme => {
+                self.theme_choice = self.theme_choice.next();
+                if let Err(e) = self.db.set_setting("theme", self.theme_choice.key()) {
+                    self.notify_error(format!("Could not save the setting: {e}"));
+                }
+            }
+            Action::OpenImport => {
+                self.dialog = Some(Dialog::Import(Box::new(ImportState::open())));
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Dialogs
+    // ---------------------------------------------------------------------
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.dialog.take() else { return };
+        let frame = Frame::new()
+            .fill(theme::p().app_bg)
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(24))
+            .shadow(ctx.global_style().visuals.window_shadow);
+        // A separate id per dialog kind, so each one gets its own size.
+        let kind = match &dialog {
+            Dialog::Bookmark(_) => "bookmark",
+            Dialog::Folder { .. } => "folder",
+            Dialog::Tag { .. } => "tag",
+            Dialog::Confirm { .. } => "confirm",
+            Dialog::Import(_) => "import",
+            Dialog::Merge { .. } => "merge",
+            Dialog::Backups(_) => "backups",
+            Dialog::Browser(_) => "browser",
+        };
+        let resp = egui::Modal::new(egui::Id::unique(("dialog", kind)))
+            .frame(frame)
+            .backdrop_color(Color32::from_black_alpha(if theme::is_dark() { 140 } else { 70 }))
+            .show(ctx, |ui| match &mut dialog {
+                Dialog::Bookmark(form) => self.bookmark_dialog(ui, form),
+                Dialog::Folder { id, parent, name, error, focus_first } => {
+                    self.folder_dialog(ui, *id, *parent, name, error, focus_first)
+                }
+                Dialog::Tag { id, name, color, error, focus_first } => {
+                    self.tag_dialog(ui, *id, name, color, error, focus_first)
+                }
+                Dialog::Confirm { title, message, confirm, target, alt } => {
+                    self.confirm_dialog(ui, title, message, confirm, *target, alt.clone())
+                }
+                Dialog::Import(st) => self.import_dialog(ui, st),
+                Dialog::Backups(st) => self.backups_dialog(ui, st),
+                Dialog::Browser(st) => self.browser_dialog(ui, st),
+                Dialog::Merge { target, dragged, name, error, focus_first } => {
+                    self.merge_dialog(ui, *target, dragged, name, error, focus_first)
+                }
+            });
+        let done = resp.inner;
+        if !done && !resp.should_close() {
+            self.dialog = Some(dialog);
+        }
+    }
+
+    /// Cancel / confirm buttons at the bottom right of a dialog. Returns (cancel, confirm).
+    fn dialog_buttons(ui: &mut Ui, confirm: &str, danger: bool) -> (bool, bool) {
+        ui.add_space(18.0);
+        let mut out = (false, false);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            out.1 = if danger { widgets::danger_button(ui, confirm) } else { widgets::primary_button(ui, confirm) }
+                .clicked();
+            out.0 = widgets::ghost_button(ui, "Cancel").clicked();
+        });
+        out
+    }
+
+    fn bookmark_dialog(&mut self, ui: &mut Ui, f: &mut BookmarkForm) -> bool {
+        ui.set_width(480.0);
+        ui.label(
+            RichText::new(if f.id.is_some() { "Edit bookmark" } else { "Add bookmark" })
+                .font(theme::semibold(19.0))
+                .color(theme::p().text),
+        );
+        ui.add_space(8.0);
+
+        widgets::field_label(ui, "Web address");
+        let url = widgets::text_field(ui, &mut f.url, "https://example.com", 480.0);
+        if f.focus_first {
+            url.request_focus();
+            f.focus_first = false;
+        }
+        widgets::field_label(ui, "Title");
+        let hint = if f.url.trim().is_empty() {
+            "Name shown in the list".to_string()
+        } else {
+            db::domain_of(&db::normalize_url(&f.url))
+        };
+        widgets::text_field(ui, &mut f.title, &hint, 480.0);
+
+        widgets::field_label(ui, "Folder");
+        let folder_text = f.folder_id.map(|id| self.lib.folder_path(id)).unwrap_or_else(|| "Unsorted".into());
+        egui::ComboBox::from_id_salt("bm_folder").selected_text(folder_text).width(480.0).height(320.0).show_ui(
+            ui,
+            |ui| {
+                ui.selectable_value(&mut f.folder_id, None, "Unsorted");
+                for (depth, folder) in self.lib.folder_tree() {
+                    ui.selectable_value(
+                        &mut f.folder_id,
+                        Some(folder.id),
+                        format!("{}{}", "      ".repeat(depth), folder.name),
+                    );
+                }
+            },
+        );
+
+        widgets::field_label(ui, "Tags");
+        let mut new_tag_submitted = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 6.0);
+            ui.spacing_mut().interact_size.y = 22.0;
+            for tag in &self.lib.tags {
+                let on = f.tag_ids.contains(&tag.id);
+                let (bg, fg) = if on { theme::tag_colors(tag.color) } else { (theme::p().field_bg, theme::p().text_2) };
+                let label = if on { format!("✔ {}", tag.name) } else { tag.name.clone() };
+                if widgets::pill(ui, &label, bg, fg, false).clicked() {
+                    if on {
+                        f.tag_ids.retain(|t| *t != tag.id);
+                    } else {
+                        f.tag_ids.push(tag.id);
+                    }
+                }
+            }
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut f.new_tag)
+                    .hint_text(RichText::new("+ new tag").color(theme::p().text_3))
+                    .desired_width(90.0)
+                    .font(FontId::proportional(12.5))
+                    .margin(Margin::symmetric(8, 2))
+                    .background_color(theme::p().field_bg),
+            );
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                new_tag_submitted = true;
+            }
+        });
+        if new_tag_submitted {
+            let name = f.new_tag.trim().to_string();
+            if !name.is_empty() {
+                if let Some(existing) = self.lib.tags.iter().find(|t| t.name.eq_ignore_ascii_case(&name)) {
+                    if !f.tag_ids.contains(&existing.id) {
+                        f.tag_ids.push(existing.id);
+                    }
+                } else {
+                    let color = self.lib.tags.len() % theme::TAG_COLOR_COUNT;
+                    let r = self.db.add_tag(&name, color);
+                    if let Some(id) = self.write(r) {
+                        f.tag_ids.push(id);
+                    }
+                }
+                f.new_tag.clear();
+            }
+        }
+
+        widgets::field_label(ui, "Notes");
+        ui.add(
+            egui::TextEdit::multiline(&mut f.notes)
+                .hint_text(RichText::new("Optional").color(theme::p().text_3))
+                .desired_width(480.0)
+                .desired_rows(3)
+                .margin(Margin::symmetric(10, 7))
+                .background_color(theme::p().field_bg),
+        );
+        ui.add_space(8.0);
+        widgets::checkbox(ui, &mut f.reading_list, "Add to reading list");
+
+        if let Some(err) = &f.error {
+            ui.add_space(6.0);
+            ui.label(RichText::new(err).size(13.0).color(theme::p().danger));
+        }
+
+        let (cancel, mut save) = Self::dialog_buttons(ui, if f.id.is_some() { "Save" } else { "Add bookmark" }, false);
+        if ui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter)) {
+            save = true;
+        }
+        if cancel {
+            return true;
+        }
+        if save {
+            let url = db::normalize_url(&f.url);
+            if url.is_empty() {
+                f.error = Some("Please enter a web address.".into());
+                return false;
+            }
+            let title = if f.title.trim().is_empty() { db::domain_of(&url) } else { f.title.trim().to_string() };
+            let read_state = match (f.reading_list, f.original_read_state) {
+                (false, _) => ReadState::None,
+                (true, ReadState::None) => ReadState::Unread,
+                (true, s) => s,
+            };
+            let input = BookmarkInput {
+                folder_id: f.folder_id,
+                title,
+                url,
+                notes: f.notes.trim().to_string(),
+                read_state,
+                tag_ids: f.tag_ids.clone(),
+            };
+            let result = match f.id {
+                Some(id) => self.db.update_bookmark(id, &input).map(|_| id),
+                None => self.db.add_bookmark(&input),
+            };
+            if let Some(id) = self.write(result) {
+                self.selected = vec![id];
+                self.anchor = Some(id);
+                self.notify(if f.id.is_some() { "Bookmark saved" } else { "Bookmark added" });
+                return true;
+            }
+        }
+        false
+    }
+
+    fn folder_dialog(
+        &mut self,
+        ui: &mut Ui,
+        id: Option<Id>,
+        parent: Option<Id>,
+        name: &mut String,
+        error: &mut Option<String>,
+        focus_first: &mut bool,
+    ) -> bool {
+        ui.set_width(380.0);
+        let title = match (id, parent) {
+            (Some(_), _) => "Rename folder".to_string(),
+            (None, Some(p)) => {
+                format!("New folder in \u{201C}{}\u{201D}", self.lib.folder(p).map(|f| f.name.as_str()).unwrap_or(""))
+            }
+            (None, None) => "New folder".to_string(),
+        };
+        ui.label(RichText::new(title).font(theme::semibold(19.0)).color(theme::p().text));
+        ui.add_space(8.0);
+        widgets::field_label(ui, "Name");
+        let r = widgets::text_field(ui, name, "e.g. Recipes", 380.0);
+        if *focus_first {
+            r.request_focus();
+            *focus_first = false;
+        }
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if let Some(err) = error {
+            ui.add_space(6.0);
+            ui.label(RichText::new(err.as_str()).size(13.0).color(theme::p().danger));
+        }
+        let (cancel, save) = Self::dialog_buttons(ui, if id.is_some() { "Rename" } else { "Create" }, false);
+        if cancel {
+            return true;
+        }
+        if save || enter {
+            let n = name.trim();
+            if n.is_empty() {
+                *error = Some("Please enter a name.".into());
+                return false;
+            }
+            let result = match id {
+                Some(id) => self.db.rename_folder(id, n).map(|_| id),
+                None => self.db.add_folder(parent, n),
+            };
+            if let Some(new_id) = self.write(result) {
+                if id.is_none() {
+                    self.view = View::Folder(new_id);
+                    self.search.clear();
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn tag_dialog(
+        &mut self,
+        ui: &mut Ui,
+        id: Option<Id>,
+        name: &mut String,
+        color: &mut usize,
+        error: &mut Option<String>,
+        focus_first: &mut bool,
+    ) -> bool {
+        ui.set_width(380.0);
+        ui.label(
+            RichText::new(if id.is_some() { "Edit tag" } else { "New tag" })
+                .font(theme::semibold(19.0))
+                .color(theme::p().text),
+        );
+        ui.add_space(8.0);
+        widgets::field_label(ui, "Name");
+        let r = widgets::text_field(ui, name, "e.g. Gaming", 380.0);
+        if *focus_first {
+            r.request_focus();
+            *focus_first = false;
+        }
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+
+        widgets::field_label(ui, "Colour");
+        ui.horizontal(|ui| {
+            for (i, cname) in theme::TAG_NAMES.iter().enumerate() {
+                let (bg, fg) = theme::tag_colors(i);
+                let (bg, fg) = (&bg, &fg);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                let p = ui.painter();
+                p.circle_filled(rect.center(), 12.0, *bg);
+                p.circle_stroke(rect.center(), 12.0, Stroke::new(1.0, widgets::blend(*bg, *fg, 0.25)));
+                p.circle_filled(rect.center(), 4.0, *fg);
+                if *color == i {
+                    p.circle_stroke(rect.center(), 14.5, Stroke::new(2.0, *fg));
+                }
+                if resp.on_hover_text(*cname).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    *color = i;
+                }
+            }
+        });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Preview").size(12.5).color(theme::p().text_2));
+            let (bg, fg) = theme::tag_colors(*color);
+            let shown = if name.trim().is_empty() { "tag" } else { name.trim() };
+            widgets::pill(ui, shown, bg, fg, false);
+        });
+        if let Some(err) = error {
+            ui.add_space(6.0);
+            ui.label(RichText::new(err.as_str()).size(13.0).color(theme::p().danger));
+        }
+        let (cancel, save) = Self::dialog_buttons(ui, if id.is_some() { "Save" } else { "Create" }, false);
+        if cancel {
+            return true;
+        }
+        if save || enter {
+            let n = name.trim();
+            if n.is_empty() {
+                *error = Some("Please enter a name.".into());
+                return false;
+            }
+            if self.lib.tags.iter().any(|t| Some(t.id) != id && t.name.eq_ignore_ascii_case(n)) {
+                *error = Some("A tag with this name already exists.".into());
+                return false;
+            }
+            let result = match id {
+                Some(id) => self.db.update_tag(id, n, *color).map(|_| id),
+                None => self.db.add_tag(n, *color),
+            };
+            return self.write(result).is_some();
+        }
+        false
+    }
+
+    fn merge_dialog(
+        &mut self,
+        ui: &mut Ui,
+        target: Id,
+        dragged: &[Id],
+        name: &mut String,
+        error: &mut Option<String>,
+        focus_first: &mut bool,
+    ) -> bool {
+        let Some(t) = self.lib.bookmark(target) else { return true };
+        let parent = t.folder_id;
+        let mut ids = vec![target];
+        ids.extend(dragged.iter().copied().filter(|id| *id != target && self.lib.bookmark(*id).is_some()));
+        ui.set_width(400.0);
+        ui.label(RichText::new("New folder").font(theme::semibold(19.0)).color(theme::p().text));
+        ui.add_space(6.0);
+        let place = parent
+            .map(|p| format!("in \u{201C}{}\u{201D}", self.lib.folder_path(p)))
+            .unwrap_or_else(|| "at the top level".into());
+        let what = if ids.len() == 2 {
+            format!("\u{201C}{}\u{201D} and 1 other bookmark", short(&t.title))
+        } else {
+            format!("\u{201C}{}\u{201D} and {} other bookmarks", short(&t.title), ids.len() - 1)
+        };
+        ui.label(
+            RichText::new(format!("{what} will go into a new folder {place}.")).size(13.5).color(theme::p().text_2),
+        );
+        widgets::field_label(ui, "Folder name");
+        let r = widgets::text_field(ui, name, "e.g. Recipes", 400.0);
+        if *focus_first {
+            r.request_focus();
+            // Select the suggested name so typing replaces it.
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), r.id) {
+                let range = egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(name.chars().count()),
+                );
+                state.cursor.set_char_range(Some(range));
+                state.store(ui.ctx(), r.id);
+            }
+            *focus_first = false;
+        }
+        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if let Some(err) = error {
+            ui.add_space(6.0);
+            ui.label(RichText::new(err.as_str()).size(13.0).color(theme::p().danger));
+        }
+        let (cancel, create) = Self::dialog_buttons(ui, "Create folder", false);
+        if cancel {
+            return true;
+        }
+        if create || enter {
+            let n = name.trim();
+            if n.is_empty() {
+                *error = Some("Please enter a name.".into());
+                return false;
+            }
+            let r = self.db.new_folder_with(parent, n, &ids);
+            if let Some(folder) = self.write(r) {
+                if let Some(p) = parent {
+                    self.expanded.insert(p);
+                }
+                self.notify(format!("Folder \u{201C}{}\u{201D} created with {}", short(n), count_label(ids.len())));
+                self.selected.clear();
+                self.view = View::Folder(folder);
+                self.search.clear();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A small label that follows the mouse while dragging.
+    fn drag_badge(&self, ctx: &egui::Context) {
+        let Some(drag) = egui::DragAndDrop::payload::<Drag>(ctx) else { return };
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            egui::DragAndDrop::clear_payload(ctx);
+            return;
+        }
+        let Some(pos) = ctx.pointer_latest_pos() else { return };
+        let text = match drag.as_ref() {
+            Drag::Bookmarks(ids) if ids.len() == 1 => {
+                self.lib.bookmark(ids[0]).map(|b| short(&b.title)).unwrap_or_default()
+            }
+            Drag::Bookmarks(ids) => count_label(ids.len()),
+            Drag::Folder(id) => {
+                format!("Folder \u{201C}{}\u{201D}", self.lib.folder(*id).map(|f| short(&f.name)).unwrap_or_default())
+            }
+        };
+        ctx.set_cursor_icon(CursorIcon::Grabbing);
+        egui::Area::new(egui::Id::unique("drag_badge"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(pos + Vec2::new(16.0, 10.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(theme::p().inverse_bg)
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(text).size(13.0).color(theme::p().inverse_text))
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    });
+            });
+    }
+
+    fn confirm_dialog(
+        &mut self,
+        ui: &mut Ui,
+        title: &str,
+        message: &str,
+        confirm: &str,
+        target: DeleteTarget,
+        alt: Option<(String, DeleteTarget)>,
+    ) -> bool {
+        ui.set_width(if alt.is_some() { 540.0 } else { 420.0 });
+        ui.label(RichText::new(title).font(theme::semibold(19.0)).color(theme::p().text));
+        ui.add_space(8.0);
+        ui.label(RichText::new(message).size(14.0).color(theme::p().text_2));
+        ui.add_space(18.0);
+        let mut chosen = None;
+        let mut cancel = false;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if widgets::danger_button(ui, confirm).clicked() {
+                chosen = Some(target);
+            }
+            if let Some((label, alt_target)) = &alt
+                && widgets::ghost_button(ui, label).clicked()
+            {
+                chosen = Some(*alt_target);
+            }
+            cancel = widgets::ghost_button(ui, "Cancel").clicked();
+        });
+        if cancel {
+            return true;
+        }
+        let Some(target) = chosen else { return false };
+        match target {
+            DeleteTarget::TrashFolder { id, keep_bookmarks } => {
+                let name = self.lib.folder(id).map(|f| f.name.clone()).unwrap_or_default();
+                let r = self.db.trash_folder(id, keep_bookmarks);
+                if let Some(receipt) = self.write(r) {
+                    let msg = if keep_bookmarks {
+                        format!(
+                            "Folder \u{201C}{}\u{201D} moved to Trash  ·  {} moved to Unsorted",
+                            short(&name),
+                            count_label(receipt.moved.len())
+                        )
+                    } else {
+                        format!(
+                            "Folder \u{201C}{}\u{201D} and {} moved to Trash",
+                            short(&name),
+                            count_label(receipt.bookmarks)
+                        )
+                    };
+                    self.notify_undo(msg, receipt);
+                }
+            }
+            DeleteTarget::TrashUnsorted => {
+                let r = self.db.trash_unsorted();
+                if let Some(receipt) = self.write(r) {
+                    let msg = format!("{} moved to Trash", count_label(receipt.bookmarks));
+                    self.notify_undo(msg, receipt);
+                }
+            }
+            DeleteTarget::Tag(id) => {
+                let r = self.db.delete_tag(id);
+                if self.write(r).is_some() {
+                    self.notify("Tag deleted");
+                }
+            }
+            DeleteTarget::BookmarkForever(id) => {
+                let r = self.db.delete_bookmark_forever(id);
+                if self.write(r).is_some() {
+                    self.notify("Deleted for good");
+                }
+            }
+            DeleteTarget::FolderForever(id) => {
+                self.backup_before(crate::backups::Reason::BeforeDeletingForever);
+                let r = self.db.delete_folder_forever(id);
+                if self.write(r).is_some() {
+                    self.notify("Deleted for good");
+                }
+            }
+            DeleteTarget::EmptyTrash => {
+                self.backup_before(crate::backups::Reason::BeforeDeletingForever);
+                let r = self.db.empty_trash();
+                if let Some(n) = self.write(r) {
+                    self.notify(format!("Trash emptied  ·  {} deleted for good", count_label(n)));
+                }
+            }
+        }
+        true
+    }
+
+    // ---------------------------------------------------------------------
+    // Toast
+    // ---------------------------------------------------------------------
+
+    /// Draws the message at the bottom of the window. Returns an Undo request if clicked.
+    fn toast(&mut self, ctx: &egui::Context) -> Option<Action> {
+        let now = ctx.input(|i| i.time);
+        let t = self.toast.as_mut()?;
+        if t.started == 0.0 {
+            t.started = now;
+        }
+        let duration = if t.undo.is_some() {
+            8.0
+        } else if t.error {
+            6.0
+        } else {
+            2.5
+        };
+        if now - t.started > duration {
+            self.toast = None;
+            return None;
+        }
+        let (fg, bg) = if t.error {
+            (theme::p().danger, theme::p().danger_bg)
+        } else {
+            (theme::p().inverse_text, theme::p().inverse_bg)
+        };
+        let message = t.message.clone();
+        let has_undo = t.undo.is_some();
+        let mut undo_clicked = false;
+        let area = egui::Area::new(egui::Id::unique("toast"))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -24.0))
+            .interactable(has_undo)
+            .show(ctx, |ui| {
+                Frame::new().fill(bg).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(16, 8)).show(
+                    ui,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(message).size(13.5).color(fg))
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                            );
+                            if has_undo {
+                                ui.add_space(10.0);
+                                let undo = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Undo")
+                                                .font(theme::semibold(13.5))
+                                                .color(theme::p().inverse_link),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("Ctrl+Z")
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                undo_clicked = undo.clicked();
+                            }
+                        });
+                    },
+                );
+            });
+        // Keep the message up while the mouse is over it.
+        if area.response.contains_pointer() {
+            t.started = now - 1.0;
+        }
+        let ctrl_z = has_undo && self.dialog.is_none() && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Z));
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        if undo_clicked || ctrl_z {
+            let receipt = self.toast.take().and_then(|t| t.undo)?;
+            return Some(Action::Undo(receipt));
+        }
+        None
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let typing = ctx.memory(|m| m.focused().is_some());
+        ctx.input(|i| {
+            if i.modifiers.command && i.key_pressed(Key::F) {
+                self.focus_search = true;
+            }
+            if i.modifiers.command && i.key_pressed(Key::N) {
+                actions.push(Action::AddBookmark);
+            }
+            if typing {
+                return;
+            }
+            if i.modifiers.command && i.key_pressed(Key::A) {
+                actions.push(Action::SelectAll);
+            }
+            if !self.selected.is_empty() {
+                if i.key_pressed(Key::Escape) && !egui::DragAndDrop::has_any_payload(ctx) {
+                    self.selected.clear();
+                }
+                if i.key_pressed(Key::Delete) {
+                    actions.push(Action::TrashMany(self.selected_in_order()));
+                }
+                if i.key_pressed(Key::Enter) {
+                    actions.push(Action::OpenMany(self.selected_in_order()));
+                }
+                if i.key_pressed(Key::F2) && self.selected.len() == 1 {
+                    actions.push(Action::EditBookmark(self.selected[0]));
+                }
+            }
+        });
+    }
+}
+
+impl eframe::App for BookmarkApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let dark = match self.theme_choice {
+            theme::ThemeChoice::System => ctx.system_theme() == Some(egui::Theme::Dark),
+            theme::ThemeChoice::Light => false,
+            theme::ThemeChoice::Dark => true,
+        };
+        if self.applied_dark != Some(dark) {
+            theme::apply_style(&ctx, dark);
+            self.applied_dark = Some(dark);
+        }
+        let mut actions = Vec::new();
+        self.shortcuts(&ctx, &mut actions);
+        self.poll_checker(&ctx);
+        self.poll_icons(&ctx);
+        self.check_outside_changes();
+
+        egui::Panel::left("sidebar")
+            .exact_size(250.0)
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(theme::p().sidebar_bg)
+                    .inner_margin(Margin { left: 10, right: 10, top: 18, bottom: 8 })
+                    .stroke(Stroke::new(1.0, theme::p().border)),
+            )
+            .show(ui, |ui| self.sidebar(ui, &mut actions));
+
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(theme::p().app_bg).inner_margin(Margin {
+                left: 28,
+                right: 28,
+                top: 20,
+                bottom: 0,
+            }))
+            .show(ui, |ui| self.main_area(ui, &mut actions));
+
+        self.drag_badge(&ctx);
+
+        for a in actions {
+            self.apply(&ctx, a);
+        }
+        self.dialogs(&ctx);
+        if let Some(undo) = self.toast(&ctx) {
+            self.apply(&ctx, undo);
+        }
+    }
+}
+
+/// "1 bookmark" / "12 bookmarks".
+fn count_label(n: usize) -> String {
+    if n == 1 { "1 bookmark".to_string() } else { format!("{n} bookmarks") }
+}
+
+/// Shortens long titles for messages.
+fn short(text: &str) -> String {
+    if text.chars().count() > 40 {
+        format!("{}…", text.chars().take(38).collect::<String>())
+    } else {
+        text.to_string()
+    }
+}
+
+#[cfg(test)]
+mod recent_tests {
+    use super::*;
+
+    #[test]
+    fn recent_periods_and_day_names() {
+        let now = chrono::Local::now().timestamp();
+        // Each longer period starts earlier, and "Today" starts at most a day ago.
+        let starts: Vec<i64> = RecentPeriod::ALL.iter().map(|p| p.since()).collect();
+        assert!(starts.windows(2).all(|w| w[0] > w[1]));
+        assert!(now - starts[0] < 86_400 && now >= starts[0]);
+        assert_eq!(RecentPeriod::from_key("month"), RecentPeriod::Month);
+        assert_eq!(RecentPeriod::from_key("???"), RecentPeriod::Week);
+
+        assert_eq!(day_label(now), "Today");
+        let midday_yesterday = (chrono::Local::now().date_naive() - chrono::Days::new(1))
+            .and_hms_opt(12, 0, 0)
+            .and_then(|t| t.and_local_timezone(chrono::Local).earliest())
+            .unwrap()
+            .timestamp();
+        assert_eq!(day_label(midday_yesterday), "Yesterday");
+        assert!(day_label(now - 400 * 86_400).contains(", 20"), "older than a year shows the year");
+    }
+}

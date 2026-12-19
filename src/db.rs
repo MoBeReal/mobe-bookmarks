@@ -1,0 +1,1523 @@
+//! Storage layer: a single SQLite file holding folders, bookmarks and tags.
+//!
+//! The UI keeps a full in-memory copy (`Library`) and reloads it after every
+//! change. That keeps the code simple and is fast even for tens of thousands
+//! of bookmarks.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+
+use crate::importer::{Node, Root};
+
+pub type Id = i64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ReadState {
+    /// Not on the reading list.
+    #[default]
+    None,
+    /// On the reading list, not read yet.
+    Unread,
+    /// On the reading list, already read.
+    Read,
+}
+
+impl ReadState {
+    fn from_i64(v: i64) -> Self {
+        match v {
+            1 => ReadState::Unread,
+            2 => ReadState::Read,
+            _ => ReadState::None,
+        }
+    }
+    fn to_i64(self) -> i64 {
+        match self {
+            ReadState::None => 0,
+            ReadState::Unread => 1,
+            ReadState::Read => 2,
+        }
+    }
+}
+
+/// Result of the most recent link check (filled in by the link checker in a later phase).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkStatus {
+    Unchecked,
+    Ok,
+    Moved,
+    Broken,
+    Uncertain,
+}
+
+impl LinkStatus {
+    fn to_i64(self) -> i64 {
+        match self {
+            LinkStatus::Unchecked => 0,
+            LinkStatus::Ok => 1,
+            LinkStatus::Moved => 2,
+            LinkStatus::Broken => 3,
+            LinkStatus::Uncertain => 4,
+        }
+    }
+
+    /// Link problems worth showing (everything but OK and not checked).
+    pub fn is_problem(self) -> bool {
+        matches!(self, LinkStatus::Moved | LinkStatus::Broken | LinkStatus::Uncertain)
+    }
+
+    fn from_i64(v: i64) -> Self {
+        match v {
+            1 => LinkStatus::Ok,
+            2 => LinkStatus::Moved,
+            3 => LinkStatus::Broken,
+            4 => LinkStatus::Uncertain,
+            _ => LinkStatus::Unchecked,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Folder {
+    pub id: Id,
+    pub parent_id: Option<Id>,
+    pub name: String,
+    /// When it was moved to the Trash (milliseconds), if it is there.
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Bookmark {
+    pub id: Id,
+    pub folder_id: Option<Id>,
+    pub title: String,
+    pub url: String,
+    pub notes: String,
+    pub read_state: ReadState,
+    pub link_status: LinkStatus,
+    pub added_at: i64,
+    /// Place in the folder's custom order (lower comes first).
+    pub position: i64,
+    pub tag_ids: Vec<Id>,
+    /// When it was moved to the Trash (milliseconds), if it is there.
+    pub deleted_at: Option<i64>,
+    /// Link check: when (unix seconds), what happened, and where a moved link now leads.
+    pub last_checked: Option<i64>,
+    pub check_detail: Option<String>,
+    pub final_url: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Tag {
+    pub id: Id,
+    pub name: String,
+    /// Index into the theme's tag colours (`theme::tag_colors`).
+    pub color: usize,
+}
+
+/// Everything the UI needs, loaded in one go.
+#[derive(Default)]
+pub struct Library {
+    /// Folders and bookmarks in use (not in the Trash).
+    pub folders: Vec<Folder>,
+    pub bookmarks: Vec<Bookmark>,
+    pub tags: Vec<Tag>,
+    /// Everything in the Trash.
+    pub trash_folders: Vec<Folder>,
+    pub trash_bookmarks: Vec<Bookmark>,
+}
+
+impl Library {
+    pub fn folder(&self, id: Id) -> Option<&Folder> {
+        self.folders.iter().find(|f| f.id == id)
+    }
+    pub fn tag(&self, id: Id) -> Option<&Tag> {
+        self.tags.iter().find(|t| t.id == id)
+    }
+    pub fn bookmark(&self, id: Id) -> Option<&Bookmark> {
+        self.bookmarks.iter().find(|b| b.id == id)
+    }
+
+    /// Child folders of `parent` (None = top level), sorted by name.
+    pub fn children(&self, parent: Option<Id>) -> Vec<&Folder> {
+        let mut v: Vec<&Folder> = self.folders.iter().filter(|f| f.parent_id == parent).collect();
+        v.sort_by_key(|f| f.name.to_lowercase());
+        v
+    }
+
+    /// `id` plus every folder nested under it.
+    pub fn descendants(&self, id: Id) -> Vec<Id> {
+        let mut out = vec![id];
+        let mut i = 0;
+        while i < out.len() {
+            let cur = out[i];
+            out.extend(self.folders.iter().filter(|f| f.parent_id == Some(cur)).map(|f| f.id));
+            i += 1;
+        }
+        out
+    }
+
+    /// Folder tree flattened depth-first, with nesting depth. Used for pickers.
+    pub fn folder_tree(&self) -> Vec<(usize, &Folder)> {
+        fn walk<'a>(lib: &'a Library, parent: Option<Id>, depth: usize, out: &mut Vec<(usize, &'a Folder)>) {
+            for f in lib.children(parent) {
+                out.push((depth, f));
+                walk(lib, Some(f.id), depth + 1, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, None, 0, &mut out);
+        out
+    }
+
+    /// "Gaming / Rust gamedev" style path.
+    pub fn folder_path(&self, id: Id) -> String {
+        let mut parts = Vec::new();
+        let mut cur = self.folder_any(id);
+        while let Some(f) = cur {
+            parts.push(f.name.as_str());
+            cur = f.parent_id.and_then(|p| self.folder_any(p));
+        }
+        parts.reverse();
+        parts.join(" / ")
+    }
+
+    /// A folder, whether in use or in the Trash.
+    pub fn folder_any(&self, id: Id) -> Option<&Folder> {
+        self.folder(id).or_else(|| self.trash_folders.iter().find(|f| f.id == id))
+    }
+
+    /// Folders shown in the Trash: those deleted on their own, not as part of a parent folder.
+    pub fn trash_top_folders(&self) -> Vec<&Folder> {
+        let mut v: Vec<&Folder> = self
+            .trash_folders
+            .iter()
+            .filter(|f| {
+                let parent = f.parent_id.and_then(|p| self.trash_folders.iter().find(|t| t.id == p));
+                parent.is_none_or(|p| p.deleted_at != f.deleted_at)
+            })
+            .collect();
+        v.sort_by_key(|f| std::cmp::Reverse(f.deleted_at));
+        v
+    }
+
+    /// Bookmarks shown in the Trash on their own (not inside a deleted folder shown above them).
+    pub fn trash_loose_bookmarks(&self) -> Vec<&Bookmark> {
+        let mut v: Vec<&Bookmark> = self
+            .trash_bookmarks
+            .iter()
+            .filter(|b| {
+                let folder = b.folder_id.and_then(|f| self.trash_folders.iter().find(|t| t.id == f));
+                folder.is_none_or(|f| f.deleted_at != b.deleted_at)
+            })
+            .collect();
+        v.sort_by_key(|b| (std::cmp::Reverse(b.deleted_at), b.id));
+        v
+    }
+
+    /// Number of bookmarks deleted together with a deleted folder (including its subfolders).
+    pub fn trash_folder_count(&self, id: Id) -> usize {
+        let Some(top) = self.trash_folders.iter().find(|f| f.id == id) else { return 0 };
+        let mut ids = vec![id];
+        let mut i = 0;
+        while i < ids.len() {
+            let cur = ids[i];
+            ids.extend(
+                self.trash_folders
+                    .iter()
+                    .filter(|f| f.parent_id == Some(cur) && f.deleted_at == top.deleted_at)
+                    .map(|f| f.id),
+            );
+            i += 1;
+        }
+        self.trash_bookmarks
+            .iter()
+            .filter(|b| b.deleted_at == top.deleted_at && b.folder_id.is_some_and(|f| ids.contains(&f)))
+            .count()
+    }
+
+    /// Bookmarks whose link is saved more than once, grouped by normalized link.
+    pub fn duplicate_groups(&self) -> HashMap<String, Vec<Id>> {
+        let mut groups: HashMap<String, Vec<Id>> = HashMap::new();
+        for b in &self.bookmarks {
+            groups.entry(url_key(&b.url)).or_default().push(b.id);
+        }
+        groups.retain(|_, ids| ids.len() > 1);
+        groups
+    }
+
+    /// Number of bookmarks in each folder, including nested subfolders.
+    pub fn folder_counts(&self) -> HashMap<Id, usize> {
+        let mut direct: HashMap<Id, usize> = HashMap::new();
+        for b in &self.bookmarks {
+            if let Some(f) = b.folder_id {
+                *direct.entry(f).or_default() += 1;
+            }
+        }
+        self.folders
+            .iter()
+            .map(|f| (f.id, self.descendants(f.id).iter().map(|d| direct.get(d).copied().unwrap_or(0)).sum()))
+            .collect()
+    }
+}
+
+pub struct Db {
+    conn: Connection,
+    path: PathBuf,
+    /// Last Trash batch id handed out, so two deletes never share one.
+    last_batch: i64,
+}
+
+/// What a move to the Trash did, so it can be undone.
+#[derive(Clone, Debug)]
+pub struct TrashReceipt {
+    /// Everything moved to the Trash in one go shares this `deleted_at` value.
+    pub batch: i64,
+    pub bookmarks: usize,
+    /// Bookmarks moved out of a deleted folder ("keep bookmarks"): (bookmark, original folder).
+    pub moved: Vec<(Id, Option<Id>)>,
+}
+
+/// Fields the user can edit on a bookmark.
+pub struct BookmarkInput {
+    pub folder_id: Option<Id>,
+    pub title: String,
+    pub url: String,
+    pub notes: String,
+    pub read_state: ReadState,
+    pub tag_ids: Vec<Id>,
+}
+
+/// Creates the tables in a new database, or upgrades an older one. Returns true if it was new.
+fn migrate(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let fresh = version == 0;
+    if fresh {
+        conn.execute_batch(
+            "CREATE TABLE folders (
+                id        INTEGER PRIMARY KEY,
+                parent_id INTEGER REFERENCES folders(id) ON DELETE CASCADE,
+                name      TEXT NOT NULL,
+                position  INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE bookmarks (
+                id           INTEGER PRIMARY KEY,
+                folder_id    INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+                title        TEXT NOT NULL,
+                url          TEXT NOT NULL,
+                notes        TEXT NOT NULL DEFAULT '',
+                read_state   INTEGER NOT NULL DEFAULT 0,
+                link_status  INTEGER NOT NULL DEFAULT 0,
+                last_checked INTEGER,
+                added_at     INTEGER NOT NULL,
+                position     INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE tags (
+                id    INTEGER PRIMARY KEY,
+                name  TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                color INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE bookmark_tags (
+                bookmark_id INTEGER NOT NULL REFERENCES bookmarks(id) ON DELETE CASCADE,
+                tag_id      INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+                PRIMARY KEY (bookmark_id, tag_id)
+            );
+            CREATE INDEX idx_bookmarks_folder ON bookmarks(folder_id);
+            CREATE INDEX idx_folders_parent ON folders(parent_id);",
+        )?;
+        conn.pragma_update(None, "user_version", 1)?;
+        version = 1;
+    }
+    if version < 2 {
+        // Version 2 (app 0.4) adds the Trash.
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE bookmarks ADD COLUMN deleted_at INTEGER;
+             ALTER TABLE folders ADD COLUMN deleted_at INTEGER;
+             PRAGMA user_version = 2;
+             COMMIT;",
+        )?;
+        version = 2;
+    }
+    if version < 3 {
+        // Version 3 (app 0.6) keeps the details of link checks.
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE bookmarks ADD COLUMN check_code INTEGER;
+             ALTER TABLE bookmarks ADD COLUMN check_detail TEXT;
+             ALTER TABLE bookmarks ADD COLUMN final_url TEXT;
+             PRAGMA user_version = 3;
+             COMMIT;",
+        )?;
+        version = 3;
+    }
+    if version < 4 {
+        // Version 4 (app 0.7) adds app settings, such as the theme.
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             PRAGMA user_version = 4;
+             COMMIT;",
+        )?;
+        version = 4;
+    }
+    if version < 5 {
+        // Version 5 (app 0.8) stores website icons, one per domain.
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE favicons (domain TEXT PRIMARY KEY, png BLOB, fetched_at INTEGER NOT NULL);
+             PRAGMA user_version = 5;
+             COMMIT;",
+        )?;
+    }
+    Ok(fresh)
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
+/// Brings back `folder` and every folder above it that is in the Trash.
+fn restore_ancestors(tx: &Transaction, mut folder: Option<Id>) -> rusqlite::Result<()> {
+    while let Some(id) = folder {
+        tx.execute("UPDATE folders SET deleted_at = NULL WHERE id = ?1", [id])?;
+        folder = tx.query_row("SELECT parent_id FROM folders WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
+    }
+    Ok(())
+}
+
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+impl Db {
+    /// Opens (or creates) the database. Returns `true` as the second value when it was just created.
+    pub fn open(path: &Path) -> rusqlite::Result<(Self, bool)> {
+        let conn = Connection::open(path)?;
+        // The browser helper can write at the same time as the app: wait for each other.
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        let fresh = migrate(&conn)?;
+        Ok((Db { conn, path: path.to_path_buf(), last_batch: 0 }, fresh))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Changes whenever another program (the browser helper) has changed the database.
+    pub fn data_version(&self) -> i64 {
+        self.conn.query_row("PRAGMA data_version", [], |r| r.get(0)).unwrap_or(0)
+    }
+
+    pub fn load(&self) -> rusqlite::Result<Library> {
+        let folders = self
+            .conn
+            .prepare("SELECT id, parent_id, name, deleted_at FROM folders")?
+            .query_map([], |r| {
+                Ok(Folder { id: r.get(0)?, parent_id: r.get(1)?, name: r.get(2)?, deleted_at: r.get(3)? })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let (trash_folders, folders): (Vec<Folder>, Vec<Folder>) =
+            folders.into_iter().partition(|f| f.deleted_at.is_some());
+
+        let tags = self
+            .conn
+            .prepare("SELECT id, name, color FROM tags ORDER BY name COLLATE NOCASE")?
+            .query_map([], |r| Ok(Tag { id: r.get(0)?, name: r.get(1)?, color: r.get::<_, i64>(2)? as usize }))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut tag_map: HashMap<Id, Vec<Id>> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare("SELECT bookmark_id, tag_id FROM bookmark_tags")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, Id>(1)?)))?;
+            for row in rows {
+                let (b, t) = row?;
+                tag_map.entry(b).or_default().push(t);
+            }
+        }
+
+        let bookmarks = self
+            .conn
+            .prepare(
+                "SELECT id, folder_id, title, url, notes, read_state, link_status, added_at, deleted_at,
+                        last_checked, check_detail, final_url, position
+                 FROM bookmarks",
+            )?
+            .query_map([], |r| {
+                let id: Id = r.get(0)?;
+                Ok(Bookmark {
+                    id,
+                    folder_id: r.get(1)?,
+                    title: r.get(2)?,
+                    url: r.get(3)?,
+                    notes: r.get(4)?,
+                    read_state: ReadState::from_i64(r.get(5)?),
+                    link_status: LinkStatus::from_i64(r.get(6)?),
+                    added_at: r.get(7)?,
+                    tag_ids: Vec::new(),
+                    deleted_at: r.get(8)?,
+                    last_checked: r.get(9)?,
+                    check_detail: r.get(10)?,
+                    final_url: r.get(11)?,
+                    position: r.get(12)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(|mut b| {
+                b.tag_ids = tag_map.remove(&b.id).unwrap_or_default();
+                b
+            })
+            .collect::<Vec<Bookmark>>();
+
+        let (trash_bookmarks, bookmarks): (Vec<Bookmark>, Vec<Bookmark>) =
+            bookmarks.into_iter().partition(|b: &Bookmark| b.deleted_at.is_some());
+        Ok(Library { folders, bookmarks, tags, trash_folders, trash_bookmarks })
+    }
+
+    // ---- bookmarks ------------------------------------------------------
+
+    pub fn add_bookmark(&mut self, b: &BookmarkInput) -> rusqlite::Result<Id> {
+        let tx = self.conn.transaction()?;
+        let position = next_position(&tx, b.folder_id)?;
+        tx.execute(
+            "INSERT INTO bookmarks (folder_id, title, url, notes, read_state, added_at, position)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![b.folder_id, b.title, b.url, b.notes, b.read_state.to_i64(), now(), position],
+        )?;
+        let id = tx.last_insert_rowid();
+        for t in &b.tag_ids {
+            tx.execute("INSERT OR IGNORE INTO bookmark_tags (bookmark_id, tag_id) VALUES (?1, ?2)", params![id, t])?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn update_bookmark(&mut self, id: Id, b: &BookmarkInput) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        // A changed URL means the old link-check result no longer applies.
+        let old_url: Option<String> =
+            tx.query_row("SELECT url FROM bookmarks WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+        let reset_status = old_url.as_deref() != Some(b.url.as_str());
+        // Moved to another folder: goes to the end of that folder's custom order.
+        let old_folder: Option<Id> =
+            tx.query_row("SELECT folder_id FROM bookmarks WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
+        if old_folder != b.folder_id {
+            let position = next_position(&tx, b.folder_id)?;
+            tx.execute("UPDATE bookmarks SET position = ?1 WHERE id = ?2", params![position, id])?;
+        }
+        tx.execute(
+            "UPDATE bookmarks SET folder_id = ?1, title = ?2, url = ?3, notes = ?4, read_state = ?5,
+                 link_status = CASE WHEN ?6 THEN 0 ELSE link_status END,
+                 check_detail = CASE WHEN ?6 THEN NULL ELSE check_detail END,
+                 final_url = CASE WHEN ?6 THEN NULL ELSE final_url END
+             WHERE id = ?7",
+            params![b.folder_id, b.title, b.url, b.notes, b.read_state.to_i64(), reset_status, id],
+        )?;
+        tx.execute("DELETE FROM bookmark_tags WHERE bookmark_id = ?1", [id])?;
+        for t in &b.tag_ids {
+            tx.execute("INSERT OR IGNORE INTO bookmark_tags (bookmark_id, tag_id) VALUES (?1, ?2)", params![id, t])?;
+        }
+        tx.commit()
+    }
+
+    /// Deletes a bookmark for good (used from the Trash).
+    pub fn delete_bookmark_forever(&self, id: Id) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM bookmarks WHERE id = ?1", [id]).map(|_| ())
+    }
+
+    /// Moves bookmarks to the end of another folder (keeping their order).
+    pub fn move_bookmarks(&mut self, ids: &[Id], folder: Option<Id>) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        let start = next_position(&tx, folder)?;
+        for (position, id) in (start..).zip(ids) {
+            tx.execute(
+                "UPDATE bookmarks SET folder_id = ?1, position = ?2 WHERE id = ?3",
+                params![folder, position, id],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// Puts `ids` in `folder`, in exactly this order (the folder's custom order).
+    pub fn set_order(&mut self, folder: Option<Id>, ids: &[Id]) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        for (i, id) in ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE bookmarks SET folder_id = ?1, position = ?2 WHERE id = ?3",
+                params![folder, i as i64, id],
+            )?;
+        }
+        tx.commit()
+    }
+
+    pub fn set_read_state(&mut self, ids: &[Id], state: ReadState) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        for id in ids {
+            tx.execute("UPDATE bookmarks SET read_state = ?1 WHERE id = ?2", params![state.to_i64(), id])?;
+        }
+        tx.commit()
+    }
+
+    /// Adds a tag to several bookmarks. Returns how many didn't have it yet.
+    pub fn add_tag_to(&mut self, ids: &[Id], tag: Id) -> rusqlite::Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut n = 0;
+        for id in ids {
+            n += tx.execute(
+                "INSERT OR IGNORE INTO bookmark_tags (bookmark_id, tag_id) VALUES (?1, ?2)",
+                params![id, tag],
+            )?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    // ---- folders --------------------------------------------------------
+
+    pub fn add_folder(&self, parent: Option<Id>, name: &str) -> rusqlite::Result<Id> {
+        self.conn.execute("INSERT INTO folders (parent_id, name) VALUES (?1, ?2)", params![parent, name])?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn rename_folder(&self, id: Id, name: &str) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE folders SET name = ?1 WHERE id = ?2", params![name, id]).map(|_| ())
+    }
+
+    /// Moves a folder under another one (or to the top level). The caller makes sure it isn't
+    /// moved into itself or one of its own subfolders.
+    pub fn move_folder(&self, id: Id, parent: Option<Id>) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE folders SET parent_id = ?1 WHERE id = ?2", params![parent, id]).map(|_| ())
+    }
+
+    /// Creates a folder and moves the given bookmarks into it. Returns the new folder's id.
+    pub fn new_folder_with(&mut self, parent: Option<Id>, name: &str, ids: &[Id]) -> rusqlite::Result<Id> {
+        let tx = self.conn.transaction()?;
+        tx.execute("INSERT INTO folders (parent_id, name) VALUES (?1, ?2)", params![parent, name])?;
+        let folder = tx.last_insert_rowid();
+        for (i, id) in ids.iter().enumerate() {
+            tx.execute(
+                "UPDATE bookmarks SET folder_id = ?1, position = ?2 WHERE id = ?3",
+                params![folder, i as i64, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(folder)
+    }
+
+    // ---- backups --------------------------------------------------------
+
+    /// Writes a complete, compact copy of the database to `target` (which must not exist yet).
+    pub fn backup_to(&self, target: &Path) -> rusqlite::Result<()> {
+        self.conn.execute("VACUUM INTO ?1", [target.to_string_lossy()]).map(|_| ())
+    }
+
+    /// Replaces everything with the contents of a backup file, then upgrades it if it was made
+    /// by an older version of the app.
+    pub fn restore_from(&mut self, source: &Path) -> rusqlite::Result<()> {
+        self.conn.restore(rusqlite::MAIN_DB, source, None::<fn(rusqlite::backup::Progress)>)?;
+        self.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        migrate(&self.conn)?;
+        Ok(())
+    }
+
+    // ---- website icons --------------------------------------------------
+
+    /// Stored icons: domain → PNG (None: the site has no usable icon). Failures older than a
+    /// week are left out so they are tried again.
+    pub fn favicons(&self) -> rusqlite::Result<HashMap<String, Option<Vec<u8>>>> {
+        let week_ago = now() - 7 * 24 * 3600;
+        let mut stmt =
+            self.conn.prepare("SELECT domain, png FROM favicons WHERE png IS NOT NULL OR fetched_at > ?1")?;
+        let rows = stmt.query_map([week_ago], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)))?;
+        rows.collect()
+    }
+
+    pub fn save_favicons(&mut self, icons: &[(String, Option<Vec<u8>>)]) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        for (domain, png) in icons {
+            tx.execute(
+                "INSERT INTO favicons (domain, png, fetched_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(domain) DO UPDATE SET png = ?2, fetched_at = ?3",
+                params![domain, png, now()],
+            )?;
+        }
+        tx.commit()
+    }
+
+    pub fn clear_favicons(&self) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM favicons", []).map(|_| ())
+    }
+
+    // ---- settings -------------------------------------------------------
+
+    pub fn setting(&self, key: &str) -> Option<String> {
+        self.conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).optional().ok().flatten()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2",
+                [key, value],
+            )
+            .map(|_| ())
+    }
+
+    // ---- link checks ----------------------------------------------------
+
+    pub fn save_link_results(&mut self, results: &[crate::linkcheck::CheckResult]) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        let checked = now();
+        for r in results {
+            tx.execute(
+                "UPDATE bookmarks SET link_status = ?1, check_code = ?2, check_detail = ?3, final_url = ?4,
+                     last_checked = ?5
+                 WHERE id = ?6",
+                params![r.status.to_i64(), r.code, r.detail, r.final_url, checked, r.id],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// For moved links: replaces the saved address with the new one. Returns how many changed.
+    pub fn use_new_addresses(&mut self, ids: &[Id]) -> rusqlite::Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut n = 0;
+        for id in ids {
+            n += tx.execute(
+                "UPDATE bookmarks SET url = final_url, final_url = NULL, link_status = 1, check_detail = 'Address updated'
+                 WHERE id = ?1 AND link_status = 2 AND final_url IS NOT NULL",
+                [id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Clears a link problem the user knows is fine.
+    pub fn mark_links_ok(&mut self, ids: &[Id]) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        for id in ids {
+            tx.execute(
+                "UPDATE bookmarks SET link_status = 1, check_detail = 'Marked as working', final_url = NULL WHERE id = ?1",
+                [id],
+            )?;
+        }
+        tx.commit()
+    }
+
+    // ---- trash ----------------------------------------------------------
+
+    fn next_batch(&mut self) -> i64 {
+        let t = now_ms().max(self.last_batch + 1);
+        self.last_batch = t;
+        t
+    }
+
+    /// Moves bookmarks to the Trash together (one Undo puts them all back).
+    pub fn trash_bookmarks(&mut self, ids: &[Id]) -> rusqlite::Result<TrashReceipt> {
+        let batch = self.next_batch();
+        let tx = self.conn.transaction()?;
+        let mut n = 0;
+        for id in ids {
+            n += tx.execute(
+                "UPDATE bookmarks SET deleted_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+                params![batch, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(TrashReceipt { batch, bookmarks: n, moved: Vec::new() })
+    }
+
+    /// Moves a folder and its subfolders to the Trash. Their bookmarks go to the Trash too,
+    /// or, with `keep_bookmarks`, are moved to Unsorted.
+    pub fn trash_folder(&mut self, id: Id, keep_bookmarks: bool) -> rusqlite::Result<TrashReceipt> {
+        let batch = self.next_batch();
+        let tx = self.conn.transaction()?;
+        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS sub_ids (id INTEGER PRIMARY KEY); DELETE FROM sub_ids;")?;
+        tx.execute(
+            "WITH RECURSIVE sub(id) AS (
+                 SELECT ?1 UNION ALL
+                 SELECT f.id FROM folders f JOIN sub ON f.parent_id = sub.id WHERE f.deleted_at IS NULL
+             )
+             INSERT INTO sub_ids SELECT id FROM sub",
+            [id],
+        )?;
+        let mut moved = Vec::new();
+        let mut count = 0;
+        if keep_bookmarks {
+            let mut stmt = tx.prepare(
+                "SELECT id, folder_id FROM bookmarks WHERE deleted_at IS NULL AND folder_id IN (SELECT id FROM sub_ids)",
+            )?;
+            moved = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            tx.execute(
+                "UPDATE bookmarks SET folder_id = NULL WHERE deleted_at IS NULL AND folder_id IN (SELECT id FROM sub_ids)",
+                [],
+            )?;
+        } else {
+            count = tx.execute(
+                "UPDATE bookmarks SET deleted_at = ?1 WHERE deleted_at IS NULL AND folder_id IN (SELECT id FROM sub_ids)",
+                [batch],
+            )?;
+        }
+        tx.execute("UPDATE folders SET deleted_at = ?1 WHERE id IN (SELECT id FROM sub_ids)", [batch])?;
+        tx.execute("DELETE FROM sub_ids", [])?;
+        tx.commit()?;
+        Ok(TrashReceipt { batch, bookmarks: count, moved })
+    }
+
+    /// Moves every bookmark that isn't in a folder to the Trash.
+    pub fn trash_unsorted(&mut self) -> rusqlite::Result<TrashReceipt> {
+        let batch = self.next_batch();
+        let n = self
+            .conn
+            .execute("UPDATE bookmarks SET deleted_at = ?1 WHERE folder_id IS NULL AND deleted_at IS NULL", [batch])?;
+        Ok(TrashReceipt { batch, bookmarks: n, moved: Vec::new() })
+    }
+
+    /// Puts back exactly what one move to the Trash did.
+    pub fn undo_trash(&mut self, receipt: &TrashReceipt) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("UPDATE bookmarks SET deleted_at = NULL WHERE deleted_at = ?1", [receipt.batch])?;
+        tx.execute("UPDATE folders SET deleted_at = NULL WHERE deleted_at = ?1", [receipt.batch])?;
+        for (bookmark, folder) in &receipt.moved {
+            tx.execute("UPDATE bookmarks SET folder_id = ?1 WHERE id = ?2", params![folder, bookmark])?;
+        }
+        tx.commit()
+    }
+
+    /// Takes a bookmark out of the Trash. If its folder is in the Trash, the folder (and the
+    /// folders above it) come back too, empty apart from this bookmark.
+    pub fn restore_bookmark(&mut self, id: Id) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("UPDATE bookmarks SET deleted_at = NULL WHERE id = ?1", [id])?;
+        let folder: Option<Id> =
+            tx.query_row("SELECT folder_id FROM bookmarks WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
+        restore_ancestors(&tx, folder)?;
+        tx.commit()
+    }
+
+    /// Takes a folder out of the Trash with everything that was deleted along with it.
+    pub fn restore_folder(&mut self, id: Id) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        let batch: Option<i64> =
+            tx.query_row("SELECT deleted_at FROM folders WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
+        if let Some(batch) = batch {
+            let sub = "WITH RECURSIVE sub(id) AS (
+                           SELECT ?1 UNION ALL
+                           SELECT f.id FROM folders f JOIN sub ON f.parent_id = sub.id WHERE f.deleted_at = ?2
+                       )";
+            tx.execute(
+                &format!(
+                    "{sub} UPDATE bookmarks SET deleted_at = NULL
+                     WHERE deleted_at = ?2 AND folder_id IN (SELECT id FROM sub)"
+                ),
+                params![id, batch],
+            )?;
+            tx.execute(
+                &format!("{sub} UPDATE folders SET deleted_at = NULL WHERE id IN (SELECT id FROM sub)"),
+                params![id, batch],
+            )?;
+        }
+        let parent: Option<Id> =
+            tx.query_row("SELECT parent_id FROM folders WHERE id = ?1", [id], |r| r.get(0)).optional()?.flatten();
+        restore_ancestors(&tx, parent)?;
+        tx.commit()
+    }
+
+    /// Deletes a folder from the Trash for good, with its subfolders and the bookmarks in them.
+    /// Returns how many bookmarks were deleted.
+    pub fn delete_folder_forever(&mut self, id: Id) -> rusqlite::Result<usize> {
+        let tx = self.conn.transaction()?;
+        let n = tx.execute(
+            "WITH RECURSIVE sub(id) AS (
+                 SELECT ?1 UNION ALL SELECT f.id FROM folders f JOIN sub ON f.parent_id = sub.id
+             )
+             DELETE FROM bookmarks WHERE deleted_at IS NOT NULL AND folder_id IN (SELECT id FROM sub)",
+            [id],
+        )?;
+        tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Deletes everything in the Trash for good. Returns how many bookmarks were deleted.
+    pub fn empty_trash(&mut self) -> rusqlite::Result<usize> {
+        let tx = self.conn.transaction()?;
+        let n = tx.execute("DELETE FROM bookmarks WHERE deleted_at IS NOT NULL", [])?;
+        tx.execute("DELETE FROM folders WHERE deleted_at IS NOT NULL", [])?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    // ---- tags -----------------------------------------------------------
+
+    pub fn add_tag(&self, name: &str, color: usize) -> rusqlite::Result<Id> {
+        self.conn.execute("INSERT INTO tags (name, color) VALUES (?1, ?2)", params![name, color as i64])?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn update_tag(&self, id: Id, name: &str, color: usize) -> rusqlite::Result<()> {
+        self.conn
+            .execute("UPDATE tags SET name = ?1, color = ?2 WHERE id = ?3", params![name, color as i64, id])
+            .map(|_| ())
+    }
+
+    pub fn delete_tag(&self, id: Id) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM tags WHERE id = ?1", [id]).map(|_| ())
+    }
+
+    // ---- import ---------------------------------------------------------
+
+    /// Saves bookmarks read from a browser or file, all in one transaction.
+    ///
+    /// Folders with the same name at the same level are merged rather than duplicated, so
+    /// importing the same browser twice only adds what is new.
+    pub fn import(&mut self, roots: &[&Root], opts: &ImportOptions) -> rusqlite::Result<ImportReport> {
+        let tx = self.conn.transaction()?;
+        let mut ctx = ImportCtx {
+            keys: HashSet::new(),
+            undated: 0,
+            tags: HashMap::new(),
+            tag_count: 0,
+            skip_duplicates: opts.skip_duplicates,
+            report: ImportReport::default(),
+            tag_colors: opts.tag_colors.cloned().unwrap_or_default(),
+            positions: HashMap::new(),
+        };
+        {
+            let mut stmt = tx.prepare("SELECT url FROM bookmarks WHERE deleted_at IS NULL")?;
+            for url in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                ctx.keys.insert(url_key(&url?));
+            }
+            let mut stmt = tx.prepare("SELECT id, name FROM tags")?;
+            for row in stmt.query_map([], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, String>(1)?)))? {
+                let (id, name) = row?;
+                ctx.tags.insert(name.to_lowercase(), id);
+            }
+            ctx.tag_count = ctx.tags.len();
+        }
+
+        let container = match opts.container.map(str::trim).filter(|n| !n.is_empty()) {
+            Some(name) => Some(get_or_create_folder(&tx, None, name, &mut ctx.report)?),
+            None => None,
+        };
+        let mut total = 0;
+        for root in roots {
+            // A group without a name goes straight into the container folder.
+            // Without a container it goes to Unsorted.
+            let (fid, created) = match (root.name.trim().is_empty(), container) {
+                (true, Some((id, _))) => (Some(id), false),
+                (true, None) => (None, false),
+                (false, _) => {
+                    let (id, created) = get_or_create_folder(&tx, container.map(|c| c.0), &root.name, &mut ctx.report)?;
+                    (Some(id), created)
+                }
+            };
+            let n = import_nodes(&tx, &root.children, fid, &mut ctx)?;
+            if let (0, true, Some(id)) = (n, created, fid) {
+                drop_empty_folder(&tx, id, &mut ctx.report)?;
+            }
+            total += n;
+        }
+        if let Some((id, created)) = container {
+            if total == 0 && created {
+                drop_empty_folder(&tx, id, &mut ctx.report)?;
+            } else {
+                ctx.report.container_id = Some(id);
+            }
+        }
+        tx.commit()?;
+        Ok(ctx.report)
+    }
+
+    // ---- first run ------------------------------------------------------
+
+    /// A few example folders, tags and bookmarks so the app isn't empty on first launch.
+    pub fn seed_samples(&mut self) -> rusqlite::Result<()> {
+        let gaming = self.add_folder(None, "Gaming")?;
+        let gamedev = self.add_folder(Some(gaming), "Rust gamedev")?;
+        let reviews = self.add_folder(Some(gaming), "Reviews")?;
+        let news = self.add_folder(None, "News")?;
+        let learning = self.add_folder(None, "Learning")?;
+
+        let rust = self.add_tag("rust", 0)?;
+        let games = self.add_tag("games", 1)?;
+        let art = self.add_tag("art", 2)?;
+        let tnews = self.add_tag("news", 4)?;
+        let tools = self.add_tag("tools", 3)?;
+
+        // (folder, title, url, tags, reading-list state)
+        type Sample<'a> = (Option<Id>, &'a str, &'a str, &'a [Id], ReadState);
+        let samples: [Sample; 10] = [
+            (Some(gamedev), "macroquad documentation", "https://docs.rs/macroquad", &[rust, games], ReadState::None),
+            (Some(gamedev), "Bevy engine — learn", "https://bevyengine.org/learn/", &[rust, games], ReadState::Unread),
+            (Some(gamedev), "Game physics articles", "https://gafferongames.com/", &[games], ReadState::Unread),
+            (Some(gamedev), "Free game art on OpenGameArt", "https://opengameart.org/", &[art, games], ReadState::None),
+            (Some(reviews), "Game jams on itch.io", "https://itch.io/jams", &[games], ReadState::None),
+            (Some(news), "CBC News", "https://www.cbc.ca/news", &[tnews], ReadState::None),
+            (Some(news), "Radio-Canada Info", "https://ici.radio-canada.ca/info", &[tnews], ReadState::None),
+            (
+                Some(learning),
+                "The Rust Programming Language",
+                "https://doc.rust-lang.org/book/",
+                &[rust],
+                ReadState::Unread,
+            ),
+            (Some(learning), "egui web demo", "https://www.egui.rs/", &[rust, tools], ReadState::Read),
+            (None, "crates.io", "https://crates.io/", &[rust, tools], ReadState::None),
+        ];
+        for (folder, title, url, tags, read) in samples {
+            self.add_bookmark(&BookmarkInput {
+                folder_id: folder,
+                title: title.into(),
+                url: url.into(),
+                notes: String::new(),
+                read_state: read,
+                tag_ids: tags.to_vec(),
+            })?;
+        }
+        Ok(())
+    }
+}
+
+pub struct ImportOptions<'a> {
+    /// Put everything inside a top-level folder with this name (merged if it already exists).
+    pub container: Option<&'a str>,
+    /// Leave out links that are already saved.
+    pub skip_duplicates: bool,
+    /// Colours for new tags, by lower-case name (from a JSON export). Others get the next colour.
+    pub tag_colors: Option<&'a HashMap<String, usize>>,
+}
+
+#[derive(Default, Debug)]
+pub struct ImportReport {
+    pub added: usize,
+    pub duplicates: usize,
+    /// Browser-internal links (javascript:, chrome://, opera://…) that were left out.
+    pub unsupported: usize,
+    pub folders_created: usize,
+    pub container_id: Option<Id>,
+}
+
+struct ImportCtx {
+    tag_colors: HashMap<String, usize>,
+    /// Next custom-order position in each folder, so imports keep the browser's order.
+    positions: HashMap<Option<Id>, i64>,
+    keys: HashSet<String>,
+    /// Links without a date (such as open tabs) get "now", one second apart, so that
+    /// "Newest first" shows them in their original order.
+    undated: i64,
+    tags: HashMap<String, Id>,
+    tag_count: usize,
+    skip_duplicates: bool,
+    report: ImportReport,
+}
+
+/// Returns the folder's id and whether it was just created.
+fn get_or_create_folder(
+    tx: &Transaction,
+    parent: Option<Id>,
+    name: &str,
+    report: &mut ImportReport,
+) -> rusqlite::Result<(Id, bool)> {
+    let name = if name.trim().is_empty() { "Untitled folder" } else { name.trim() };
+    let existing: Option<Id> = tx
+        .query_row(
+            "SELECT id FROM folders WHERE parent_id IS ?1 AND name = ?2 COLLATE NOCASE AND deleted_at IS NULL
+             ORDER BY id LIMIT 1",
+            params![parent, name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = existing {
+        return Ok((id, false));
+    }
+    tx.execute("INSERT INTO folders (parent_id, name) VALUES (?1, ?2)", params![parent, name])?;
+    report.folders_created += 1;
+    Ok((tx.last_insert_rowid(), true))
+}
+
+/// The position after the last bookmark in `folder` (for appending in custom order).
+fn next_position(conn: &Connection, folder: Option<Id>) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT IFNULL(MAX(position), -1) + 1 FROM bookmarks WHERE folder_id IS ?1 AND deleted_at IS NULL",
+        [folder],
+        |r| r.get(0),
+    )
+}
+
+fn drop_empty_folder(tx: &Transaction, id: Id, report: &mut ImportReport) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM folders WHERE id = ?1", [id])?;
+    report.folders_created = report.folders_created.saturating_sub(1);
+    Ok(())
+}
+
+/// Imports `nodes` into `folder`; returns how many bookmarks were added (including subfolders).
+fn import_nodes(tx: &Transaction, nodes: &[Node], folder: Option<Id>, ctx: &mut ImportCtx) -> rusqlite::Result<usize> {
+    let mut added = 0;
+    for node in nodes {
+        match node {
+            Node::Folder { name, children } => {
+                let (fid, created) = get_or_create_folder(tx, folder, name, &mut ctx.report)?;
+                let n = import_nodes(tx, children, Some(fid), ctx)?;
+                if n == 0 && created {
+                    drop_empty_folder(tx, fid, &mut ctx.report)?;
+                }
+                added += n;
+            }
+            Node::Link(link) => {
+                let url = link.url.trim();
+                if !is_supported_url(url) {
+                    ctx.report.unsupported += 1;
+                    continue;
+                }
+                let key = url_key(url);
+                if ctx.skip_duplicates && ctx.keys.contains(&key) {
+                    ctx.report.duplicates += 1;
+                    continue;
+                }
+                let title = if link.title.trim().is_empty() { domain_of(url) } else { link.title.trim().to_string() };
+                let position = match ctx.positions.get_mut(&folder) {
+                    Some(p) => {
+                        *p += 1;
+                        *p
+                    }
+                    None => {
+                        let p = next_position(tx, folder)?;
+                        ctx.positions.insert(folder, p);
+                        p
+                    }
+                };
+                tx.execute(
+                    "INSERT INTO bookmarks (folder_id, title, url, notes, read_state, added_at, position)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        folder,
+                        title,
+                        url,
+                        link.notes,
+                        link.read_state.to_i64(),
+                        link.added_at.unwrap_or_else(|| {
+                            ctx.undated += 1;
+                            now() - ctx.undated
+                        }),
+                        position
+                    ],
+                )?;
+                let bid = tx.last_insert_rowid();
+                for tag in &link.tags {
+                    let tag_id = match ctx.tags.get(&tag.to_lowercase()) {
+                        Some(id) => *id,
+                        None => {
+                            tx.execute(
+                                "INSERT INTO tags (name, color) VALUES (?1, ?2)",
+                                params![
+                                    tag,
+                                    ctx.tag_colors.get(&tag.to_lowercase()).copied().unwrap_or(ctx.tag_count % 8)
+                                        as i64
+                                ],
+                            )?;
+                            ctx.tag_count += 1;
+                            let id = tx.last_insert_rowid();
+                            ctx.tags.insert(tag.to_lowercase(), id);
+                            id
+                        }
+                    };
+                    tx.execute(
+                        "INSERT OR IGNORE INTO bookmark_tags (bookmark_id, tag_id) VALUES (?1, ?2)",
+                        params![bid, tag_id],
+                    )?;
+                }
+                ctx.keys.insert(key);
+                ctx.report.added += 1;
+                added += 1;
+            }
+        }
+    }
+    Ok(added)
+}
+
+/// Web and file links only; browser-internal pages and bookmarklets are skipped on import.
+pub fn is_supported_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    ["http://", "https://", "ftp://", "file://"].iter().any(|p| lower.starts_with(p))
+}
+
+/// A normalized form of a link used to spot duplicates: ignores http vs https, "www.",
+/// letter case in the host, a trailing slash, the #fragment and common tracking parameters.
+pub fn url_key(url: &str) -> String {
+    let url = url.trim();
+    let (scheme, rest) = match url.split_once("://") {
+        Some((s, r)) => (s.to_ascii_lowercase(), r),
+        None => ("https".to_string(), url),
+    };
+    let scheme = if scheme == "http" || scheme == "https" { "web".to_string() } else { scheme };
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let (before_query, query) = match rest.split_once('?') {
+        Some((a, q)) => (a, Some(q)),
+        None => (rest, None),
+    };
+    let (host, path) = match before_query.find('/') {
+        Some(i) => (&before_query[..i], &before_query[i..]),
+        None => (before_query, ""),
+    };
+    let mut host = host.to_ascii_lowercase();
+    if let Some(h) = host.strip_prefix("www.") {
+        host = h.to_string();
+    }
+    for port in [":80", ":443"] {
+        if let Some(h) = host.strip_suffix(port) {
+            host = h.to_string();
+        }
+    }
+    let path = path.trim_end_matches('/');
+    let query: Vec<&str> = query
+        .map(|q| {
+            q.split('&')
+                .filter(|p| {
+                    let name = p.split('=').next().unwrap_or("").to_ascii_lowercase();
+                    !p.is_empty()
+                        && !name.starts_with("utm_")
+                        && !matches!(name.as_str(), "fbclid" | "gclid" | "msclkid" | "mc_cid" | "mc_eid" | "igshid")
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if query.is_empty() {
+        format!("{scheme}://{host}{path}")
+    } else {
+        format!("{scheme}://{host}{path}?{}", query.join("&"))
+    }
+}
+
+/// Lower-cased host without "www.", e.g. "docs.rs". Falls back to the input.
+pub fn domain_of(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = host.rsplit_once('@').map(|(_, h)| h).unwrap_or(host);
+    let host = host.split(':').next().unwrap_or(host);
+    host.trim_start_matches("www.").to_lowercase()
+}
+
+/// Adds "https://" when the user typed a bare address like "example.com".
+pub fn normalize_url(input: &str) -> String {
+    let s = input.trim();
+    if s.is_empty() || s.contains("://") || s.starts_with("mailto:") || s.starts_with("about:") {
+        s.to_string()
+    } else {
+        format!("https://{s}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_db(name: &str) -> Db {
+        let path = std::env::temp_dir().join(format!("mobe-bookmarks-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (mut db, fresh) = Db::open(&path).unwrap();
+        assert!(fresh);
+        db.seed_samples().unwrap();
+        db
+    }
+
+    #[test]
+    fn folder_to_trash_keeping_bookmarks_and_undo() {
+        let mut db = temp_db("trash-keep");
+        let lib = db.load().unwrap();
+        let gaming = lib.folders.iter().find(|f| f.name == "Gaming").unwrap().id;
+        let unsorted_before = lib.bookmarks.iter().filter(|b| b.folder_id.is_none()).count();
+
+        let receipt = db.trash_folder(gaming, true).unwrap();
+        assert_eq!(receipt.moved.len(), 5);
+        let lib = db.load().unwrap();
+        assert!(lib.folders.iter().all(|f| f.name != "Gaming" && f.name != "Rust gamedev"));
+        assert_eq!(lib.trash_top_folders().len(), 1, "only the top folder is listed");
+        assert_eq!(lib.bookmarks.iter().filter(|b| b.folder_id.is_none()).count(), unsorted_before + 5);
+
+        db.undo_trash(&receipt).unwrap();
+        let lib = db.load().unwrap();
+        assert_eq!(lib.folder_counts()[&gaming], 5, "bookmarks are back in their folders");
+        assert!(lib.trash_folders.is_empty());
+    }
+
+    #[test]
+    fn folder_with_bookmarks_to_trash_restore_and_empty() {
+        let mut db = temp_db("trash-all");
+        let lib = db.load().unwrap();
+        let total = lib.bookmarks.len();
+        let gaming = lib.folders.iter().find(|f| f.name == "Gaming").unwrap().id;
+        let gamedev = lib.folders.iter().find(|f| f.name == "Rust gamedev").unwrap().id;
+
+        // A bookmark deleted earlier on its own stays separate from the folder's batch.
+        let lone = lib.bookmarks.iter().find(|b| b.folder_id == Some(gamedev)).unwrap().id;
+        db.trash_bookmarks(&[lone]).unwrap();
+        let r = db.trash_folder(gaming, false).unwrap();
+        assert_eq!(r.bookmarks, 4);
+        let lib = db.load().unwrap();
+        assert_eq!(lib.bookmarks.len(), total - 5);
+        assert_eq!(lib.trash_folder_count(gaming), 4);
+        assert_eq!(lib.trash_loose_bookmarks().len(), 1);
+        assert_eq!(lib.folder_path(gamedev), "Gaming / Rust gamedev", "paths still work in the Trash");
+
+        // Restoring the lone bookmark brings back its folders, but not the folder's other bookmarks.
+        db.restore_bookmark(lone).unwrap();
+        let lib = db.load().unwrap();
+        assert_eq!(lib.folder_counts()[&gaming], 1);
+        assert!(lib.folder(gamedev).is_some());
+
+        // "Rust gamedev" is back in use, so its other deleted bookmarks are now listed one by
+        // one; the "Reviews" subfolder is still in the Trash and now listed on its own.
+        let top: Vec<&str> = lib.trash_top_folders().iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(top, vec!["Reviews"]);
+        let reviews = lib.trash_top_folders()[0].id;
+        assert_eq!(lib.trash_folder_count(reviews), 1);
+        let loose: Vec<Id> = lib.trash_loose_bookmarks().iter().map(|b| b.id).collect();
+        assert_eq!(loose.len(), 3);
+        for id in loose {
+            db.restore_bookmark(id).unwrap();
+        }
+        db.restore_folder(reviews).unwrap();
+        let lib = db.load().unwrap();
+        assert_eq!(lib.bookmarks.len(), total);
+        assert!(lib.trash_bookmarks.is_empty() && lib.trash_folders.is_empty());
+
+        // Restoring a whole folder brings back everything deleted with it.
+        db.trash_folder(gaming, false).unwrap();
+        db.restore_folder(gaming).unwrap();
+        let lib = db.load().unwrap();
+        assert_eq!(lib.bookmarks.len(), total);
+        assert_eq!(lib.folder_counts()[&gaming], 5);
+
+        // Move it all to the Trash again, plus Unsorted, then empty the Trash.
+        db.trash_folder(gaming, false).unwrap();
+        let unsorted = db.trash_unsorted().unwrap();
+        assert_eq!(unsorted.bookmarks, 1);
+        assert_eq!(db.empty_trash().unwrap(), 6);
+        let lib = db.load().unwrap();
+        assert_eq!(lib.bookmarks.len(), total - 6);
+        assert!(lib.folder_any(gaming).is_none());
+    }
+
+    #[test]
+    fn upgrades_a_version_1_database() {
+        let path = std::env::temp_dir().join(format!("mobe-bookmarks-v1-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE folders (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES folders(id) ON DELETE CASCADE,
+                     name TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE bookmarks (id INTEGER PRIMARY KEY, folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+                     title TEXT NOT NULL, url TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', read_state INTEGER NOT NULL DEFAULT 0,
+                     link_status INTEGER NOT NULL DEFAULT 0, last_checked INTEGER, added_at INTEGER NOT NULL,
+                     position INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, color INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE bookmark_tags (bookmark_id INTEGER NOT NULL REFERENCES bookmarks(id) ON DELETE CASCADE,
+                     tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE, PRIMARY KEY (bookmark_id, tag_id));
+                 INSERT INTO folders (id, name) VALUES (1, 'Old folder');
+                 INSERT INTO bookmarks (folder_id, title, url, added_at) VALUES (1, 'Kept', 'https://kept.example/', 1);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let (mut db, fresh) = Db::open(&path).unwrap();
+        assert!(!fresh);
+        let lib = db.load().unwrap();
+        assert_eq!(lib.bookmarks.len(), 1);
+        assert_eq!(lib.folders.len(), 1);
+        db.trash_folder(1, false).unwrap();
+        assert_eq!(db.load().unwrap().trash_bookmarks.len(), 1);
+        drop(db);
+        // Opening again doesn't try to upgrade twice.
+        assert!(Db::open(&path).is_ok());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn moving_folders_and_grouping_bookmarks() {
+        let mut db = temp_db("moves");
+        let lib = db.load().unwrap();
+        let news = lib.folders.iter().find(|f| f.name == "News").unwrap().id;
+        let gaming = lib.folders.iter().find(|f| f.name == "Gaming").unwrap().id;
+        db.move_folder(news, Some(gaming)).unwrap();
+        let lib = db.load().unwrap();
+        assert_eq!(lib.folder_path(news), "Gaming / News");
+        assert_eq!(lib.folder_counts()[&gaming], 7);
+
+        let two: Vec<Id> = lib.bookmarks.iter().filter(|b| b.folder_id == Some(news)).map(|b| b.id).collect();
+        let f = db.new_folder_with(Some(news), "Canadian news", &two).unwrap();
+        let lib = db.load().unwrap();
+        assert_eq!(lib.folder_path(f), "Gaming / News / Canadian news");
+        assert_eq!(lib.folder_counts()[&f], 2);
+
+        let tag = lib.tags.iter().find(|t| t.name == "art").unwrap().id;
+        assert_eq!(db.add_tag_to(&two, tag).unwrap(), 2);
+        assert_eq!(db.add_tag_to(&two, tag).unwrap(), 0, "already tagged");
+        db.set_read_state(&two, ReadState::Unread).unwrap();
+        let r = db.trash_bookmarks(&two).unwrap();
+        assert_eq!(r.bookmarks, 2);
+        db.undo_trash(&r).unwrap();
+        db.move_bookmarks(&two, None).unwrap();
+        let lib = db.load().unwrap();
+        assert!(two.iter().all(|id| lib.bookmark(*id).unwrap().folder_id.is_none()));
+        assert!(two.iter().all(|id| lib.bookmark(*id).unwrap().read_state == ReadState::Unread));
+    }
+
+    #[test]
+    fn link_results_are_saved() {
+        use crate::linkcheck::CheckResult;
+        let mut db = temp_db("links");
+        let lib = db.load().unwrap();
+        let a = lib.bookmarks[0].id;
+        let b = lib.bookmarks[1].id;
+        db.save_link_results(&[
+            CheckResult {
+                id: a,
+                status: LinkStatus::Moved,
+                code: Some(200),
+                final_url: Some("https://new.example/".into()),
+                detail: "Now at https://new.example/".into(),
+            },
+            CheckResult {
+                id: b,
+                status: LinkStatus::Broken,
+                code: Some(404),
+                final_url: None,
+                detail: "Page not found (404)".into(),
+            },
+        ])
+        .unwrap();
+        let lib = db.load().unwrap();
+        assert_eq!(lib.bookmark(a).unwrap().link_status, LinkStatus::Moved);
+        assert!(lib.bookmark(b).unwrap().last_checked.is_some());
+        assert_eq!(db.use_new_addresses(&[a, b]).unwrap(), 1, "only moved links change");
+        db.mark_links_ok(&[b]).unwrap();
+        let lib = db.load().unwrap();
+        assert_eq!(lib.bookmark(a).unwrap().url, "https://new.example/");
+        assert_eq!(lib.bookmark(a).unwrap().link_status, LinkStatus::Ok);
+        assert_eq!(lib.bookmark(b).unwrap().link_status, LinkStatus::Ok);
+    }
+
+    #[test]
+    fn custom_order() {
+        let mut db = temp_db("order");
+        let lib = db.load().unwrap();
+        let gamedev = lib.folders.iter().find(|f| f.name == "Rust gamedev").unwrap().id;
+        let order = |db: &Db| -> Vec<Id> {
+            let lib = db.load().unwrap();
+            let mut v: Vec<&Bookmark> = lib.bookmarks.iter().filter(|b| b.folder_id == Some(gamedev)).collect();
+            v.sort_by_key(|b| (b.position, b.added_at, b.id));
+            v.iter().map(|b| b.id).collect()
+        };
+        let first = order(&db);
+        assert_eq!(first.len(), 4);
+        let mut rev = first.clone();
+        rev.reverse();
+        db.set_order(Some(gamedev), &rev).unwrap();
+        assert_eq!(order(&db), rev);
+
+        // Moving a bookmark in appends it at the end.
+        let crates = lib.bookmarks.iter().find(|b| b.folder_id.is_none()).unwrap().id;
+        db.move_bookmarks(&[crates], Some(gamedev)).unwrap();
+        assert_eq!(*order(&db).last().unwrap(), crates);
+    }
+
+    #[test]
+    fn tags_are_saved_and_removed() {
+        let mut db = temp_db("tags");
+        let lib = db.load().unwrap();
+        let b = lib.bookmarks.iter().find(|b| b.title == "crates.io").unwrap().clone();
+        let tag = db.add_tag("Recipes", 5).unwrap();
+        let mut tags = b.tag_ids.clone();
+        tags.push(tag);
+        db.update_bookmark(
+            b.id,
+            &BookmarkInput {
+                folder_id: b.folder_id,
+                title: b.title.clone(),
+                url: b.url.clone(),
+                notes: "note".into(),
+                read_state: ReadState::Unread,
+                tag_ids: tags,
+            },
+        )
+        .unwrap();
+        let lib = db.load().unwrap();
+        let saved = lib.bookmark(b.id).unwrap();
+        assert!(saved.tag_ids.contains(&tag));
+        assert_eq!(saved.read_state, ReadState::Unread);
+
+        db.delete_tag(tag).unwrap();
+        assert!(!db.load().unwrap().bookmark(b.id).unwrap().tag_ids.contains(&tag));
+    }
+
+    #[test]
+    fn duplicate_keys() {
+        assert_eq!(url_key("http://www.Example.com/page/"), url_key("https://example.com/page"));
+        assert_eq!(url_key("https://example.com/a?utm_source=x&id=3#top"), url_key("https://example.com/a?id=3"));
+        assert_ne!(url_key("https://example.com/a?id=3"), url_key("https://example.com/a?id=4"));
+        assert_ne!(url_key("https://example.com/A"), url_key("https://example.com/a"));
+    }
+
+    #[test]
+    fn import_merges_folders_and_skips_duplicates() {
+        use crate::importer::{Link, Node, Root};
+        let link = |t: &str, u: &str, tags: &[&str]| {
+            Node::Link(Link {
+                title: t.into(),
+                url: u.into(),
+                added_at: None,
+                tags: tags.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            })
+        };
+        let root = Root {
+            name: "Bookmarks bar".into(),
+            children: vec![
+                link("crates (again)", "http://www.crates.io", &[]),
+                link("New one", "https://new.example/", &["Rust", "fresh"]),
+                link("Bookmarklet", "javascript:alert(1)", &[]),
+                Node::Folder {
+                    name: "Empty after dedupe".into(),
+                    children: vec![link("dup", "https://crates.io/", &[])],
+                },
+                Node::Folder { name: "Kept".into(), children: vec![link("k", "https://kept.example/", &[])] },
+            ],
+        };
+        let mut db = temp_db("import");
+        let before = db.load().unwrap();
+        let opts = ImportOptions { container: Some("Imported from Test"), skip_duplicates: true, tag_colors: None };
+        let r = db.import(&[&root], &opts).unwrap();
+        assert_eq!((r.added, r.duplicates, r.unsupported), (2, 2, 1));
+        let lib = db.load().unwrap();
+        assert_eq!(lib.bookmarks.len(), before.bookmarks.len() + 2);
+        assert!(lib.folders.iter().all(|f| f.name != "Empty after dedupe"));
+        assert_eq!(
+            lib.folder_path(lib.folders.iter().find(|f| f.name == "Kept").unwrap().id),
+            "Imported from Test / Bookmarks bar / Kept"
+        );
+        // "Rust" matches the existing "rust" tag; "fresh" is created.
+        assert_eq!(lib.tags.len(), before.tags.len() + 1);
+
+        // Importing again adds nothing and creates no new folders.
+        let r2 = db.import(&[&root], &opts).unwrap();
+        assert_eq!((r2.added, r2.folders_created), (0, 0));
+        assert_eq!(db.load().unwrap().folders.len(), lib.folders.len());
+    }
+
+    #[test]
+    fn url_helpers() {
+        assert_eq!(domain_of("https://www.Example.com:8080/a?b#c"), "example.com");
+        assert_eq!(domain_of("docs.rs/macroquad"), "docs.rs");
+        assert_eq!(normalize_url("  example.com "), "https://example.com");
+        assert_eq!(normalize_url("http://x.org"), "http://x.org");
+    }
+}

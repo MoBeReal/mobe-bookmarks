@@ -1,0 +1,156 @@
+/* Same colours as the app (light and dark). */
+:root {
+  --bg: #ffffff;
+  --text: #1f1f1e;
+  --text-2: #6b6b68;
+  --text-3: #8e8e8a;
+  --border: #e7e7e4;
+  --field: #f2f2ef;
+  --hover: #ebebe8;
+  --accent: #2f6fde;
+  --accent-hover: #285fc0;
+  --accent-text: #1d4fae;
+  --danger: #c63a3a;
+  --danger-bg: #fbeaea;
+  --success: #2e7d32;
+  --success-bg: #e8f3e9;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1e1f22;
+    --text: #e8e8e5;
+    --text-2: #a8a8a4;
+    --text-3: #85857f;
+    --border: #333439;
+    --field: #2a2b30;
+    --hover: #34353b;
+    --accent: #3d7fee;
+    --accent-hover: #5590f2;
+    --accent-text: #a8c8ff;
+    --danger: #ee7472;
+    --danger-bg: #3a2526;
+    --success: #8bd68f;
+    --success-bg: #22342a;
+    color-scheme: dark;
+  }
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  width: 380px;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.4 "Segoe UI", system-ui, -apple-system, "Noto Sans", sans-serif;
+}
+[hidden] { display: none !important; }
+
+.state { padding: 16px 18px 16px; }
+
+/* ---- header ---- */
+.head { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.site-icon {
+  width: 34px; height: 34px; flex: none; padding: 7px;
+  border-radius: 8px; background: var(--field);
+}
+.head-text { min-width: 0; }
+.heading { font-size: 15px; font-weight: 600; }
+.subheading { color: var(--text-2); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.subheading.saved { color: var(--success); }
+
+/* ---- fields ---- */
+.label { display: block; font-size: 12px; font-weight: 600; color: var(--text-2); margin: 10px 0 4px; }
+.label-row { display: flex; align-items: baseline; justify-content: space-between; }
+.field {
+  width: 100%; border: 1px solid transparent; border-radius: 8px;
+  background: var(--field); color: var(--text);
+  font: inherit; padding: 7px 10px; outline: none;
+}
+.field:focus, .tags:focus-within { border-color: var(--accent); background: var(--bg); }
+select.field { padding: 6px 8px; cursor: pointer; }
+textarea.field { resize: vertical; min-height: 56px; }
+.url { color: var(--text-3); font-size: 11.5px; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.new-folder { margin-top: 6px; }
+.hint { display: block; color: var(--text-3); font-size: 11.5px; margin-top: 3px; }
+
+.link {
+  border: 0; background: none; padding: 0; cursor: pointer;
+  color: var(--accent-text); font: inherit; font-size: 12px;
+}
+.link:hover { text-decoration: underline; }
+.notes-btn { display: block; margin-top: 10px; }
+
+/* ---- tags ---- */
+.tags { display: flex; flex-wrap: wrap; gap: 5px; padding: 5px 6px; min-height: 34px; cursor: text; }
+.tags input { flex: 1; min-width: 90px; border: 0; outline: none; background: none; color: var(--text); font: inherit; padding: 2px 4px; }
+.chip {
+  display: inline-flex; align-items: center; gap: 3px;
+  border-radius: 99px; padding: 1px 4px 1px 9px; font-size: 12px; line-height: 20px;
+}
+.chip button {
+  border: 0; background: none; color: inherit; opacity: .65; cursor: pointer;
+  font-size: 13px; line-height: 1; padding: 0 3px; border-radius: 99px;
+}
+.chip button:hover { opacity: 1; }
+.suggestions {
+  margin-top: 4px; border: 1px solid var(--border); border-radius: 8px;
+  padding: 4px; display: flex; flex-wrap: wrap; gap: 5px;
+}
+.suggestions .chip { padding: 1px 9px; cursor: pointer; border: 1px solid transparent; }
+.suggestions .chip.active { border-color: var(--accent); }
+.suggestions .new { background: var(--field); color: var(--text-2); }
+
+/* ---- checkbox ---- */
+.check { display: flex; align-items: center; gap: 8px; margin-top: 14px; cursor: pointer; user-select: none; }
+.check input { position: absolute; opacity: 0; pointer-events: none; }
+.check .box {
+  width: 16px; height: 16px; border-radius: 4px; flex: none;
+  border: 1.5px solid var(--text-3); position: relative;
+}
+.check input:checked + .box { background: var(--accent); border-color: var(--accent); }
+.check input:checked + .box::after {
+  content: ""; position: absolute; left: 4.5px; top: 1px; width: 4px; height: 8px;
+  border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg);
+}
+.check input:focus-visible + .box { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* ---- buttons ---- */
+.buttons { display: flex; gap: 8px; margin-top: 16px; }
+.spacer { flex: 1; }
+.button {
+  border: 0; border-radius: 8px; padding: 7px 14px; cursor: pointer;
+  background: var(--field); color: var(--text); font: inherit; font-weight: 500;
+}
+.button:hover { background: var(--hover); }
+.button.primary { background: var(--accent); color: #fff; font-weight: 600; }
+.button.primary:hover { background: var(--accent-hover); }
+.button.danger { background: none; color: var(--danger); padding-left: 6px; padding-right: 6px; }
+.button.danger:hover { background: var(--danger-bg); }
+.button:disabled { opacity: .6; cursor: default; }
+
+.error {
+  margin-top: 12px; padding: 8px 10px; border-radius: 8px;
+  background: var(--danger-bg); color: var(--danger); font-size: 12px;
+}
+
+/* ---- messages ---- */
+.message { text-align: center; padding: 26px 24px 24px; }
+.logo { width: 40px; height: 40px; }
+.message-title { font-size: 15px; font-weight: 600; margin-top: 10px; }
+.message-text { color: var(--text-2); margin-top: 4px; }
+.done-mark {
+  width: 44px; height: 44px; margin: 0 auto; border-radius: 50%;
+  background: var(--success-bg); color: var(--success);
+  font-size: 22px; line-height: 44px; font-weight: 700;
+}
+.steps { text-align: left; margin: 14px 0 0; padding-left: 22px; color: var(--text); }
+.steps li { margin: 4px 0; }
+.detail { color: var(--text-3); font-size: 11px; margin-top: 12px; word-break: break-word; }
+
+.spinner {
+  width: 22px; height: 22px; margin: 40px auto; border-radius: 50%;
+  border: 2.5px solid var(--field); border-top-color: var(--accent);
+  animation: spin .8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }

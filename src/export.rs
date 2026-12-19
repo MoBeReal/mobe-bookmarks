@@ -1,0 +1,274 @@
+//! Export to a bookmarks HTML file (which every browser can import) or to JSON.
+
+use chrono::{DateTime, Local};
+use serde_json::{Value, json};
+
+use crate::db::{Bookmark, Id, Library, ReadState};
+
+/// What to export: everything, or one folder with its subfolders.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    All,
+    Folder(Id),
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn sorted_bookmarks(lib: &Library, folder: Option<Id>) -> Vec<&Bookmark> {
+    let mut v: Vec<&Bookmark> = lib.bookmarks.iter().filter(|b| b.folder_id == folder).collect();
+    v.sort_by_key(|b| (b.added_at, b.id));
+    v
+}
+
+fn tag_names(lib: &Library, b: &Bookmark) -> Vec<String> {
+    let mut names: Vec<String> = b.tag_ids.iter().filter_map(|t| lib.tag(*t)).map(|t| t.name.clone()).collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    names
+}
+
+/// Number of bookmarks an export will contain.
+pub fn count(lib: &Library, scope: Scope) -> usize {
+    match scope {
+        Scope::All => lib.bookmarks.len(),
+        Scope::Folder(id) => lib.folder_counts().get(&id).copied().unwrap_or(0),
+    }
+}
+
+// -------------------------------------------------------------------------
+// HTML (Netscape bookmark format)
+// -------------------------------------------------------------------------
+
+pub fn to_html(lib: &Library, scope: Scope) -> String {
+    let mut out = String::from(
+        "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
+         <!-- Exported by MoBe Bookmarks. Import it in any browser (bookmarks → import → HTML file). -->\n\
+         <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
+         <TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n",
+    );
+    match scope {
+        Scope::All => {
+            for f in lib.children(None) {
+                html_folder(lib, f.id, &f.name, 1, &mut out);
+            }
+            for b in sorted_bookmarks(lib, None) {
+                html_link(lib, b, 1, &mut out);
+            }
+        }
+        Scope::Folder(id) => {
+            if let Some(f) = lib.folder(id) {
+                html_folder(lib, f.id, &f.name, 1, &mut out);
+            }
+        }
+    }
+    out.push_str("</DL><p>\n");
+    out
+}
+
+fn html_folder(lib: &Library, id: Id, name: &str, depth: usize, out: &mut String) {
+    let pad = "    ".repeat(depth);
+    out.push_str(&format!("{pad}<DT><H3>{}</H3>\n{pad}<DL><p>\n", escape(name)));
+    for f in lib.children(Some(id)) {
+        html_folder(lib, f.id, &f.name, depth + 1, out);
+    }
+    for b in sorted_bookmarks(lib, Some(id)) {
+        html_link(lib, b, depth + 1, out);
+    }
+    out.push_str(&format!("{pad}</DL><p>\n"));
+}
+
+fn html_link(lib: &Library, b: &Bookmark, depth: usize, out: &mut String) {
+    let pad = "    ".repeat(depth);
+    let tags = tag_names(lib, b);
+    let tags_attr = if tags.is_empty() { String::new() } else { format!(" TAGS=\"{}\"", escape(&tags.join(","))) };
+    out.push_str(&format!(
+        "{pad}<DT><A HREF=\"{}\" ADD_DATE=\"{}\"{tags_attr}>{}</A>\n",
+        escape(&b.url),
+        b.added_at,
+        escape(&b.title)
+    ));
+    if !b.notes.trim().is_empty() {
+        out.push_str(&format!("{pad}<DD>{}\n", escape(b.notes.trim())));
+    }
+}
+
+// -------------------------------------------------------------------------
+// JSON (everything the app knows, easy to read or process)
+// -------------------------------------------------------------------------
+
+fn iso(unix: i64) -> String {
+    DateTime::from_timestamp(unix, 0).map(|t| t.with_timezone(&Local).to_rfc3339()).unwrap_or_default()
+}
+
+fn json_bookmark(lib: &Library, b: &Bookmark) -> Value {
+    let reading = match b.read_state {
+        ReadState::None => Value::Null,
+        ReadState::Unread => json!("unread"),
+        ReadState::Read => json!("read"),
+    };
+    let mut v = json!({
+        "title": b.title,
+        "url": b.url,
+        "added": iso(b.added_at),
+        "tags": tag_names(lib, b),
+    });
+    let obj = v.as_object_mut().unwrap();
+    if !b.notes.trim().is_empty() {
+        obj.insert("notes".into(), json!(b.notes));
+    }
+    if !reading.is_null() {
+        obj.insert("reading_list".into(), reading);
+    }
+    if b.link_status != crate::db::LinkStatus::Unchecked {
+        obj.insert("link_check".into(), json!(format!("{:?}", b.link_status).to_lowercase()));
+    }
+    v
+}
+
+fn json_folder(lib: &Library, id: Id, name: &str) -> Value {
+    json!({
+        "name": name,
+        "folders": lib.children(Some(id)).iter().map(|f| json_folder(lib, f.id, &f.name)).collect::<Vec<_>>(),
+        "bookmarks": sorted_bookmarks(lib, Some(id)).iter().map(|b| json_bookmark(lib, b)).collect::<Vec<_>>(),
+    })
+}
+
+pub fn to_json(lib: &Library, scope: Scope) -> String {
+    let (folders, loose): (Vec<Value>, Vec<Value>) = match scope {
+        Scope::All => (
+            lib.children(None).iter().map(|f| json_folder(lib, f.id, &f.name)).collect(),
+            sorted_bookmarks(lib, None).iter().map(|b| json_bookmark(lib, b)).collect(),
+        ),
+        Scope::Folder(id) => {
+            (lib.folder(id).map(|f| vec![json_folder(lib, f.id, &f.name)]).unwrap_or_default(), Vec::new())
+        }
+    };
+    let tags: Vec<Value> = lib
+        .tags
+        .iter()
+        .map(|t| json!({ "name": t.name, "color": crate::theme::TAG_NAMES[t.color % crate::theme::TAG_COLOR_COUNT] }))
+        .collect();
+    let doc = json!({
+        "exported_by": "MoBe Bookmarks",
+        "format": 1,
+        "exported_at": Local::now().to_rfc3339(),
+        "bookmark_count": count(lib, scope),
+        "tags": tags,
+        "folders": folders,
+        "unsorted": loose,
+    });
+    serde_json::to_string_pretty(&doc).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::importer::{Node, count_links, parse_html};
+
+    fn sample(name: &str) -> Library {
+        let path = std::env::temp_dir().join(format!("mobe-export-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (mut db, _) = crate::db::Db::open(&path).unwrap();
+        db.seed_samples().unwrap();
+        let lib = db.load().unwrap();
+        // A title that needs escaping.
+        let b = lib.bookmarks[0].clone();
+        db.update_bookmark(
+            b.id,
+            &crate::db::BookmarkInput {
+                folder_id: b.folder_id,
+                title: "Q&A <tips> \"quoted\"".into(),
+                url: b.url.clone(),
+                notes: "a note".into(),
+                read_state: b.read_state,
+                tag_ids: b.tag_ids.clone(),
+            },
+        )
+        .unwrap();
+        db.load().unwrap()
+    }
+
+    #[test]
+    fn html_round_trip() {
+        let lib = sample("html");
+        let html = to_html(&lib, Scope::All);
+        let nodes = parse_html(&html);
+        assert_eq!(count_links(&nodes), lib.bookmarks.len());
+        let names: Vec<&str> = nodes
+            .iter()
+            .filter_map(|n| if let Node::Folder { name, .. } = n { Some(name.as_str()) } else { None })
+            .collect();
+        assert_eq!(names, vec!["Gaming", "Learning", "News"]);
+        assert!(html.contains("Q&amp;A &lt;tips&gt; &quot;quoted&quot;"));
+        // Tags come back on re-import.
+        fn find<'a>(nodes: &'a [Node], url: &str) -> Option<&'a crate::importer::Link> {
+            nodes.iter().find_map(|n| match n {
+                Node::Link(l) if l.url == url => Some(l),
+                Node::Folder { children, .. } => find(children, url),
+                _ => None,
+            })
+        }
+        let l = find(&nodes, "https://docs.rs/macroquad").unwrap();
+        assert_eq!(l.tags, vec!["games", "rust"]);
+    }
+
+    #[test]
+    fn json_round_trip() {
+        let lib = sample("jsonrt");
+        let file = std::env::temp_dir().join(format!("mobe-export-rt-{}.json", std::process::id()));
+        std::fs::write(&file, to_json(&lib, Scope::All)).unwrap();
+        let src = crate::importer::Source::file(file.clone());
+        assert!(src.kind == crate::importer::SourceKind::Json);
+        let roots = crate::importer::load(&src).unwrap();
+        let colors = crate::importer::json_tag_colors(&file);
+        assert_eq!(colors.get("art"), Some(&2));
+
+        // Import into an empty database: everything comes back, without a container folder.
+        let path = std::env::temp_dir().join(format!("mobe-export-rt-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let (mut db, _) = crate::db::Db::open(&path).unwrap();
+        let refs: Vec<&crate::importer::Root> = roots.iter().collect();
+        let opts = crate::db::ImportOptions { container: None, skip_duplicates: true, tag_colors: Some(&colors) };
+        let r = db.import(&refs, &opts).unwrap();
+        assert_eq!(r.added, lib.bookmarks.len());
+        let back = db.load().unwrap();
+        assert_eq!(back.bookmarks.iter().filter(|b| b.folder_id.is_none()).count(), 1, "crates.io stays unsorted");
+        let q = back.bookmarks.iter().find(|b| b.title.starts_with("Q&A")).unwrap();
+        assert_eq!(q.notes, "a note");
+        assert_eq!(back.bookmarks.iter().filter(|b| b.read_state == ReadState::Unread).count(), 3);
+        assert_eq!(back.tags.iter().find(|t| t.name == "art").unwrap().color, 2);
+        assert_eq!(
+            back.folder_path(back.folders.iter().find(|f| f.name == "Rust gamedev").unwrap().id),
+            "Gaming / Rust gamedev"
+        );
+
+        // HTML keeps notes too.
+        let nodes = parse_html(&to_html(&lib, Scope::All));
+        fn notes(nodes: &[Node]) -> Vec<String> {
+            nodes
+                .iter()
+                .flat_map(|n| match n {
+                    Node::Link(l) if !l.notes.is_empty() => vec![l.notes.clone()],
+                    Node::Folder { children, .. } => notes(children),
+                    _ => vec![],
+                })
+                .collect()
+        }
+        assert_eq!(notes(&nodes), vec!["a note"]);
+    }
+
+    #[test]
+    fn folder_scope_and_json() {
+        let lib = sample("json");
+        let gaming = lib.folders.iter().find(|f| f.name == "Gaming").unwrap().id;
+        let html = to_html(&lib, Scope::Folder(gaming));
+        assert_eq!(count_links(&parse_html(&html)), 5);
+        assert_eq!(count(&lib, Scope::Folder(gaming)), 5);
+
+        let v: Value = serde_json::from_str(&to_json(&lib, Scope::All)).unwrap();
+        assert_eq!(v["bookmark_count"], lib.bookmarks.len());
+        assert_eq!(v["folders"][0]["name"], "Gaming");
+        assert_eq!(v["unsorted"][0]["url"], "https://crates.io/");
+    }
+}

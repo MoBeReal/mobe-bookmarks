@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Save to MoBe Bookmarks</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <!-- Shown while asking the app -->
+  <section id="loading" class="state"><div class="spinner"></div></section>
+
+  <!-- The save form -->
+  <form id="form" class="state" hidden autocomplete="off">
+    <header class="head">
+      <img id="site-icon" class="site-icon" alt="">
+      <div class="head-text">
+        <div id="heading" class="heading">Save to MoBe Bookmarks</div>
+        <div id="subheading" class="subheading"></div>
+      </div>
+    </header>
+
+    <label class="label" for="title">Title</label>
+    <input id="title" class="field" type="text" spellcheck="false">
+    <div id="url" class="url"></div>
+
+    <div class="label-row">
+      <label class="label" for="folder">Folder</label>
+      <button id="new-folder-btn" class="link" type="button">+ New folder</button>
+    </div>
+    <select id="folder" class="field"></select>
+    <div id="new-folder-row" class="new-folder" hidden>
+      <input id="new-folder" class="field" type="text" placeholder="New folder name">
+      <span id="new-folder-where" class="hint"></span>
+    </div>
+
+    <label class="label" for="tag-input">Tags</label>
+    <div id="tags" class="tags field">
+      <input id="tag-input" type="text" spellcheck="false" placeholder="Add a tag">
+    </div>
+    <div id="suggestions" class="suggestions" hidden></div>
+
+    <button id="notes-btn" class="link notes-btn" type="button">+ Add a note</button>
+    <div id="notes-row" hidden>
+      <label class="label" for="notes">Note</label>
+      <textarea id="notes" class="field" rows="3"></textarea>
+    </div>
+
+    <label class="check">
+      <input id="read-later" type="checkbox">
+      <span class="box"></span>
+      Add to reading list
+    </label>
+
+    <div id="error" class="error" hidden></div>
+
+    <footer class="buttons">
+      <button id="remove" class="button danger" type="button" hidden>Remove</button>
+      <span class="spacer"></span>
+      <button id="cancel" class="button" type="button">Cancel</button>
+      <button id="save" class="button primary" type="submit">Save</button>
+    </footer>
+  </form>
+
+  <!-- After saving -->
+  <section id="done" class="state message" hidden>
+    <div class="done-mark">✓</div>
+    <div id="done-text" class="message-title"></div>
+    <div id="done-sub" class="message-text"></div>
+  </section>
+
+  <!-- Problems: not connected, page that can't be saved… -->
+  <section id="problem" class="state message" hidden>
+    <img class="logo" src="icons/icon48.png" alt="">
+    <div id="problem-title" class="message-title"></div>
+    <div id="problem-text" class="message-text"></div>
+    <ol id="setup-steps" class="steps" hidden>
+      <li>Open <b>MoBe Bookmarks</b>.</li>
+      <li>At the bottom of the sidebar, choose <b>Browser extension…</b></li>
+      <li>Press <b>Connect browsers</b>, then try again here.</li>
+    </ol>
+    <div id="problem-detail" class="detail"></div>
+  </section>
+
+  <script src="popup.js"></script>
+</body>
+</html>
