@@ -284,3 +284,7 @@ Run `cargo test` for the storage and import tests.
 - Search inside the reading list by how long ago a link was added
 - From the extension: save all the tabs of a window at once into a new folder
 - A Firefox version of the extension (Firefox needs extensions to be signed by Mozilla)
+
+## License
+
+MIT, see [LICENSE](LICENSE).
