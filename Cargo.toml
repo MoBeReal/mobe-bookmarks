@@ -21,6 +21,9 @@ url = "2.5.9"
 webbrowser = "1.2.8"
 image = { version = "0.25.10", default-features = false, features = ["png", "ico", "jpeg", "gif", "bmp", "webp"] }
 
+[build-dependencies]
+winresource = "0.1.34"
+
 # The helper the browser extension talks to (see src/host/main.rs).
 [[bin]]
 name = "mobe-bookmarks-host"

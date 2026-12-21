@@ -40,6 +40,7 @@ To build it yourself instead, see [Build and run](#build-and-run).
 - **Check for updates.** Once a day the app asks GitHub whether a newer version exists, and says so
   at the bottom of the sidebar. Click the version there to check now or to turn this off. Nothing is
   installed by itself.
+- **New icon**: a bookmark ribbon folded into a smiling M, on the app, its window and the extension.
 - Fixed: pressing Esc with bookmarks selected could freeze the app.
 
 ## Version 0.9.1: Recently added
@@ -294,6 +295,7 @@ Double-click a bookmark to open it. Right-click bookmarks, folders and tags for 
 - `src/updates.rs`, `src/app/update_ui.rs`: checking GitHub for a new version
 - `src/app/ui_tests.rs`: tests that run the real interface without a window
 - `src/browsers.rs`: Connect browsers: installs the extension's files and registers the helper
+- `assets/`: the icon; `assets/draw_icon.py` draws it, `build.rs` puts it in the Windows .exe
 - `extension/`: the browser extension (built into the app, which writes it out when connecting)
 - `src/app/browser_ui.rs`: the Browser extension dialog, and noticing saves from the browser
 - `.github/workflows/build.yml`: the automatic Windows build and release

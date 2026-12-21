@@ -393,6 +393,7 @@ pub struct BookmarkApp {
     /// Website icons (inside a RefCell: rows are drawn through `&self`).
     icons: RefCell<icons::IconCache>,
     show_icons: bool,
+    logo: Option<egui::TextureHandle>,
     updates: update_ui::Updates,
     /// Last seen database version, to notice bookmarks saved from the browser.
     db_version: i64,
@@ -460,6 +461,7 @@ impl BookmarkApp {
             applied_dark: None,
             icons,
             show_icons,
+            logo: load_logo(ctx),
             updates,
             db_version: 0,
             browser_seen: None,
@@ -705,8 +707,10 @@ impl BookmarkApp {
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-            ui.painter().rect_filled(rect, CornerRadius::same(7), theme::p().accent);
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, "M", theme::semibold(14.0), Color32::WHITE);
+            if let Some(logo) = &self.logo {
+                let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                ui.painter().image(logo.id(), rect.expand(2.0), whole, Color32::WHITE);
+            }
             ui.label(RichText::new("MoBe Bookmarks").font(theme::semibold(16.0)).color(theme::p().text));
         });
         ui.add_space(14.0);
@@ -2825,6 +2829,19 @@ impl BookmarkApp {
             self.apply(&ctx, undo);
         }
     }
+}
+
+/// The app's icon, for the top of the sidebar.
+fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let picture = image::load_from_memory(crate::ICON_PNG).ok()?;
+    // Reduced here: letting the graphics card shrink it this much would look rough.
+    let picture = picture.resize_exact(64, 64, image::imageops::FilterType::Lanczos3).to_rgba8();
+    let pixels = egui::ColorImage::from_rgba_unmultiplied([64, 64], &picture);
+    Some(ctx.load_texture(
+        "logo",
+        pixels,
+        egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+    ))
 }
 
 /// "1 bookmark" / "12 bookmarks".

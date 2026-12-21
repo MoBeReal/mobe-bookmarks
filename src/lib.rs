@@ -18,6 +18,9 @@ pub mod widgets;
 
 use std::path::PathBuf;
 
+/// The app's icon, for the window, the taskbar and the sidebar.
+pub const ICON_PNG: &[u8] = include_bytes!("../assets/icon_256.png");
+
 pub const APP_NAME: &str = "MoBe Bookmarks";
 
 /// The app's data folder: %APPDATA%\MoBe Bookmarks on Windows.

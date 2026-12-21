@@ -2,7 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
-use mobe_bookmarks::{APP_NAME, app, database_path, db};
+use mobe_bookmarks::{APP_NAME, ICON_PNG, app, database_path, db};
 
 fn open_database() -> Result<db::Db, String> {
     let path = database_path().map_err(|e| format!("Could not create the data folder: {e}"))?;
@@ -20,8 +20,10 @@ fn main() -> eframe::Result {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
+    let icon = eframe::icon_data::from_png_bytes(ICON_PNG).unwrap_or_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(icon)
             .with_title(APP_NAME)
             .with_inner_size([1120.0, 720.0])
             .with_min_inner_size([780.0, 480.0]),
