@@ -14,6 +14,34 @@ signed); choose **More info → Run anyway**.
 
 To build it yourself instead, see [Build and run](#build-and-run).
 
+## Version 0.10: smarter search, long lists, all tabs at once
+
+- **Search understands more.** Words can be in any order ("rust game" finds "Game development in
+  Rust"), and accents don't matter ("cafe" finds "Café"). Rest the mouse on the search box for this
+  list:
+
+  | Type | To find |
+  | --- | --- |
+  | `"exact words"` | Words side by side |
+  | `-word` | Leave out what matches (works with filters too: `-tag:news`) |
+  | `tag:gaming` `folder:news` `site:cbc.ca` | By tag, folder (with its subfolders) or website |
+  | `title:word` `note:word` | Only in the title or the notes |
+  | `is:unread` `is:read` `is:unsorted` `is:untagged` | By state |
+  | `is:broken` `is:moved` `is:uncertain` `is:working` `is:unchecked` | By link check result |
+
+  Names with spaces need quotes: `tag:"to try"`.
+- **Long lists are fast.** Only the bookmarks in view are drawn. With 10,000 bookmarks, a frame
+  went from about 65 ms to under 1 ms.
+- **Arrow keys** move in the list, with Page Up, Page Down, Home and End. Hold Shift to select on
+  the way. Down goes from the search box to the results.
+- **Save all tabs.** At the bottom of the extension's window, *Save all tabs…* puts this window's
+  tabs in a new folder. Untick the ones you don't want; pages you've already saved start unticked.
+  In Opera you can choose between this workspace and the whole window.
+- **Check for updates.** Once a day the app asks GitHub whether a newer version exists, and says so
+  at the bottom of the sidebar. Click the version there to check now or to turn this off. Nothing is
+  installed by itself.
+- Fixed: pressing Esc with bookmarks selected could freeze the app.
+
 ## Version 0.9.1: Recently added
 
 - **Recently added** in the sidebar shows what you saved lately, newest first, grouped by day
@@ -221,8 +249,8 @@ can be downloaded from the run's page for 30 days. To publish a release:
 3. Tag the version and push the tag:
 
    ```
-   git tag v0.9.1
-   git push origin v0.9.1
+   git tag v0.10.0
+   git push origin v0.10.0
    ```
 
 GitHub then builds both programs and publishes a release named after the tag, with the zip
@@ -249,6 +277,8 @@ while the app is closed. To use a different file, set the `MOBE_BOOKMARKS_DB` en
 | Enter | Open selected bookmarks |
 | F2 | Edit selected bookmark |
 | Delete | Move selected bookmarks to the Trash |
+| Up, Down, Page Up, Page Down, Home, End | Move in the list (with Shift: select on the way) |
+| Down, in the search box | Go to the results |
 | Ctrl+A | Select all bookmarks in the list |
 | Ctrl+Z | Undo the last move to the Trash |
 | Ctrl+Enter | Save in the bookmark dialog |
@@ -260,6 +290,9 @@ Double-click a bookmark to open it. Right-click bookmarks, folders and tags for 
 - `src/main.rs`: startup and window; `src/lib.rs`: what the app and the helper share, data folder
 - `src/host/main.rs`: the helper program the browser extension talks to
 - `src/bridge.rs`: the helper's requests (look up, save, edit, remove a page)
+- `src/search.rs`: the search box's words and filters
+- `src/updates.rs`, `src/app/update_ui.rs`: checking GitHub for a new version
+- `src/app/ui_tests.rs`: tests that run the real interface without a window
 - `src/browsers.rs`: Connect browsers: installs the extension's files and registers the helper
 - `extension/`: the browser extension (built into the app, which writes it out when connecting)
 - `src/app/browser_ui.rs`: the Browser extension dialog, and noticing saves from the browser
@@ -280,9 +313,12 @@ Run `cargo test` for the storage and import tests.
 
 ## Ideas for later
 
-- Schedule a link check (for example, once a week when the app starts)
+- Check links automatically once a week, and only report the ones that newly broke
+- For dead links, offer the copy kept by the Wayback Machine
+- Keep offline copies of reading list pages
+- Suggest tags based on other bookmarks from the same site
+- Glass effects: Windows 11 Mica behind the sidebar, and glass-style floating elements
 - Search inside the reading list by how long ago a link was added
-- From the extension: save all the tabs of a window at once into a new folder
 - A Firefox version of the extension (Firefox needs extensions to be signed by Mozilla)
 
 ## License

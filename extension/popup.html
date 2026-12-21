@@ -59,6 +59,49 @@
       <button id="cancel" class="button" type="button">Cancel</button>
       <button id="save" class="button primary" type="submit">Save</button>
     </footer>
+    <button class="link all-tabs-btn" type="button" hidden></button>
+  </form>
+
+  <!-- Save all tabs -->
+  <form id="tabs-form" class="state" hidden autocomplete="off">
+    <header class="head">
+      <img class="site-icon" src="icons/icon32.png" alt="">
+      <div class="head-text">
+        <div class="heading">Save all tabs</div>
+        <div id="tabs-sub" class="subheading"></div>
+      </div>
+    </header>
+
+    <div id="scope-row" hidden>
+      <label class="label" for="scope">Tabs from</label>
+      <select id="scope" class="field"></select>
+    </div>
+
+    <label class="label" for="tabs-folder">Into a new folder</label>
+    <input id="tabs-folder" class="field" type="text" spellcheck="false">
+    <label class="label" for="tabs-parent">Inside</label>
+    <select id="tabs-parent" class="field"></select>
+
+    <div class="label-row">
+      <span class="label">Tabs</span>
+      <span><button id="tabs-all" class="link" type="button">All</button> &nbsp;
+      <button id="tabs-none" class="link" type="button">None</button></span>
+    </div>
+    <div id="tab-list" class="tab-list"></div>
+
+    <label class="check">
+      <input id="tabs-read-later" type="checkbox">
+      <span class="box"></span>
+      Add them to the reading list
+    </label>
+
+    <div id="tabs-error" class="error" hidden></div>
+
+    <footer class="buttons">
+      <span class="spacer"></span>
+      <button id="tabs-cancel" class="button" type="button">Cancel</button>
+      <button id="tabs-save" class="button primary" type="submit">Save</button>
+    </footer>
   </form>
 
   <!-- After saving -->
@@ -79,6 +122,7 @@
       <li>Press <b>Connect browsers</b>, then try again here.</li>
     </ol>
     <div id="problem-detail" class="detail"></div>
+    <button class="link all-tabs-btn" type="button" hidden></button>
   </section>
 
   <script src="popup.js"></script>

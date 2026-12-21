@@ -191,6 +191,7 @@ impl BookmarkApp {
                     "\u{2022} Click the MoBe Bookmarks button in the toolbar, or press Alt+Shift+B. \
                      A \u{2713} on it means the page is saved: click it to edit or remove it.",
                     "\u{2022} Right-click a page or a link to save it to Unsorted or to your reading list.",
+                    "\u{2022} Save all tabs, at the bottom of the same window, puts them in a new folder.",
                     "\u{2022} In Opera, pin the button: click the cube in the toolbar, then the pin.",
                 ] {
                     text(ui, line);

@@ -4,6 +4,7 @@
 //! Each message is JSON preceded by its length (4 bytes, in the computer's byte order).
 //! Requests look like `{"cmd": "info", "url": "https://…"}`; answers always have `"ok"`.
 
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
@@ -71,6 +72,8 @@ pub fn handle(db: &mut Db, request: &Value) -> Value {
         "save" => save(db, request),
         "quick_save" => quick_save(db, request),
         "trash" => trash(db, request),
+        "tabs_info" => tabs_info(db, request),
+        "save_tabs" => save_tabs(db, request),
         _ => Err(format!("Unknown request \u{201C}{cmd}\u{201D}")),
     };
     result.unwrap_or_else(error)
@@ -283,6 +286,52 @@ fn quick_save(db: &mut Db, request: &Value) -> Answer {
     Ok(json!({ "ok": true, "id": id, "already": false }))
 }
 
+/// For "Save all tabs": the folders, and which of these addresses are saved already.
+fn tabs_info(db: &Db, request: &Value) -> Answer {
+    let lib = db.load().map_err(db_err)?;
+    let folders: Vec<Value> = lib
+        .folder_tree()
+        .into_iter()
+        .map(|(depth, f)| json!({ "id": f.id, "name": f.name, "path": lib.folder_path(f.id), "depth": depth }))
+        .collect();
+    let known: HashSet<String> = lib.bookmarks.iter().map(|b| db::url_key(&b.url)).collect();
+    let urls = request.get("urls").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let saved: Vec<bool> = urls.iter().map(|u| u.as_str().is_some_and(|u| known.contains(&db::url_key(u)))).collect();
+    Ok(json!({ "ok": true, "folders": folders, "saved": saved }))
+}
+
+/// "Save all tabs": puts the chosen tabs in a new folder. The same page open twice is saved once.
+fn save_tabs(db: &mut Db, request: &Value) -> Answer {
+    let name = str_field(request, "folder");
+    if name.is_empty() {
+        return Err("Give the new folder a name.".into());
+    }
+    let parent = request.get("parent_id").and_then(Value::as_i64);
+    let lib = db.load().map_err(db_err)?;
+    if parent.is_some_and(|id| lib.folder(id).is_none()) {
+        return Err("That folder no longer exists. Close this window and try again.".into());
+    }
+    let mut seen = HashSet::new();
+    let mut pages: Vec<(String, String)> = Vec::new();
+    for tab in request.get("tabs").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
+        let url = str_field(tab, "url");
+        if db::is_supported_url(url) && seen.insert(db::url_key(url)) {
+            let title = str_field(tab, "title");
+            pages.push((if title.is_empty() { url } else { title }.to_string(), url.to_string()));
+        }
+    }
+    if pages.is_empty() {
+        return Err("Choose at least one tab.".into());
+    }
+    let read_later = request.get("read_later").and_then(Value::as_bool).unwrap_or(false);
+    let read_state = if read_later { ReadState::Unread } else { ReadState::None };
+    let id = db.add_folder_of_pages(parent, name, &pages, read_state).map_err(db_err)?;
+    let count = if pages.len() == 1 { "1 tab".to_string() } else { format!("{} tabs", pages.len()) };
+    remember_save(db, &format!("Saved {count} from your browser in {name}"));
+    let folder = db.load().map_err(db_err)?.folder_path(id);
+    Ok(json!({ "ok": true, "saved": pages.len(), "folder": folder }))
+}
+
 /// Downloads the start of a page to read its title. None if that fails or takes too long.
 pub fn page_title(url: &str) -> Option<String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -390,6 +439,37 @@ mod tests {
         assert_eq!(handle(&mut db, &json!({"cmd": "trash", "id": id}))["ok"], true);
         assert_eq!(handle(&mut db, &json!({"cmd": "lookup", "url": url}))["saved"], false);
         assert_eq!(db.load().unwrap().trash_bookmarks.len(), 1);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn saving_all_tabs() {
+        let (mut db, path) = temp_db("tabs");
+        let work = db.add_folder(None, "Work").unwrap();
+        handle(&mut db, &json!({"cmd": "quick_save", "url": "https://a.example/", "title": "A"}));
+        let info = handle(
+            &mut db,
+            &json!({"cmd": "tabs_info", "urls": ["https://a.example", "https://b.example/x", "chrome://x"]}),
+        );
+        assert_eq!(info["saved"], json!([true, false, false]));
+        assert_eq!(info["folders"][0]["name"], "Work");
+        let answer = handle(
+            &mut db,
+            &json!({"cmd": "save_tabs", "folder": " Trip ", "parent_id": work, "read_later": true, "tabs": [
+                {"url": "https://b.example/x", "title": "B"},
+                {"url": "https://b.example/x/", "title": "B again"},
+                {"url": "chrome://settings", "title": "Settings"},
+                {"url": "https://c.example/", "title": ""}]}),
+        );
+        assert_eq!(answer, json!({"ok": true, "saved": 2, "folder": "Work / Trip"}));
+        let lib = db.load().unwrap();
+        let mut pages: Vec<_> = lib.bookmarks.iter().filter(|b| b.folder_id.is_some()).collect();
+        pages.sort_by_key(|b| b.position);
+        assert_eq!(pages.iter().map(|b| b.title.as_str()).collect::<Vec<_>>(), ["B", "https://c.example/"]);
+        assert!(pages.iter().all(|b| b.read_state == ReadState::Unread));
+        assert_eq!(handle(&mut db, &json!({"cmd": "save_tabs", "folder": "X", "tabs": []}))["ok"], false);
+        assert_eq!(handle(&mut db, &json!({"cmd": "save_tabs", "folder": "", "tabs": []}))["ok"], false);
         drop(db);
         let _ = std::fs::remove_file(path);
     }

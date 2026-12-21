@@ -1,6 +1,6 @@
 [package]
 name = "mobe-bookmarks"
-version = "0.9.1"
+version = "0.10.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A bookmark manager with folders, tags and a reading list, written in Rust with egui."

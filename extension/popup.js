@@ -28,6 +28,8 @@ function show(id) {
 }
 
 function problem(title, text, { setup = false, detail = "" } = {}) {
+  // Nothing can be saved until the app is connected.
+  if (setup) for (const b of document.querySelectorAll(".all-tabs-btn")) b.hidden = true;
   $("problem-title").textContent = title;
   $("problem-text").textContent = text;
   $("setup-steps").hidden = !setup;
@@ -43,6 +45,7 @@ async function start() {
   } catch {
     tab = null;
   }
+  await offerAllTabs();
   if (!tab || !/^https?:\/\//i.test(tab.url || "")) {
     problem("This page can\u2019t be saved", "Only web pages (addresses starting with http or https) can be bookmarked.");
     return;
@@ -283,6 +286,10 @@ function fail(message) {
 
 function finished(title, text, isSaved) {
   chrome.runtime.sendMessage({ type: "changed", url: tab.url, saved: isSaved, tabId: tab.id }).catch(() => {});
+  showDone(title, text);
+}
+
+function showDone(title, text) {
   $("done-text").textContent = title;
   $("done-sub").textContent = text;
   show("done");
@@ -321,10 +328,158 @@ $("remove").addEventListener("click", async () => {
 $("cancel").addEventListener("click", () => window.close());
 
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !$("form").hidden) {
-    e.preventDefault();
-    $("form").requestSubmit();
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+    const form = [$("form"), $("tabs-form")].find((f) => !f.hidden);
+    if (form) {
+      e.preventDefault();
+      form.requestSubmit();
+    }
   }
+});
+
+// ---- saving all tabs -------------------------------------------------------------
+
+let windowTabs = []; // this window's web pages: { tab, saved, chosen }
+
+/** Tabs to list: the ones in this Opera workspace, or in the whole window. */
+function scopedTabs() {
+  return $("scope").value === "workspace" ? windowTabs.filter((t) => t.tab.workspaceId === tab.workspaceId) : windowTabs;
+}
+
+/** Shows "Save all tabs…" when the window has more than one page to save. */
+async function offerAllTabs() {
+  if (!tab) return;
+  const all = (await chrome.tabs.query({ windowId: tab.windowId })).filter((t) => /^https?:\/\//i.test(t.url || ""));
+  windowTabs = all.map((t) => ({ tab: t, saved: false, chosen: true }));
+  // Opera says which workspace each tab is in (other browsers don't have workspaces).
+  const here = all.filter((t) => t.workspaceId === tab.workspaceId).length;
+  const workspaces = tab.workspaceId !== undefined && here > 0 && here < all.length;
+  if (workspaces) {
+    $("scope").add(new Option(`This workspace (${here})`, "workspace"));
+    $("scope").add(new Option(`The whole window (${all.length})`, "window"));
+    $("scope-row").hidden = false;
+  }
+  for (const b of document.querySelectorAll(".all-tabs-btn")) {
+    b.hidden = all.length < 2;
+    b.textContent = workspaces ? "Save all tabs in this workspace\u2026" : `Save all ${all.length} tabs in this window\u2026`;
+    b.addEventListener("click", openTabs);
+  }
+}
+
+async function openTabs() {
+  show("loading");
+  const answer = await ask({ cmd: "tabs_info", urls: windowTabs.map((t) => t.tab.url) });
+  if (!answer.ok) {
+    if (answer.notConnected) {
+      problem("Connect MoBe Bookmarks first", "The extension saves pages through the MoBe Bookmarks app.", {
+        setup: true,
+        detail: answer.error,
+      });
+    } else {
+      problem("Something went wrong", answer.error);
+    }
+    return;
+  }
+  // Pages that are saved already start unticked.
+  windowTabs.forEach((t, i) => {
+    t.saved = Boolean(answer.saved[i]);
+    t.chosen = !t.saved;
+  });
+  const parent = $("tabs-parent");
+  parent.replaceChildren(new Option("Top level", ""));
+  for (const f of answer.folders) {
+    const option = new Option("\u2003".repeat(f.depth) + f.name, String(f.id));
+    option.title = f.path;
+    parent.add(option);
+  }
+  const date = new Date().toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+  $("tabs-folder").value = `${tab.workspaceName || "Tabs"}, ${date}`;
+  drawTabs();
+  show("tabs-form");
+  $("tabs-folder").focus();
+  $("tabs-folder").select();
+}
+
+function drawTabs() {
+  const rows = scopedTabs().map((t) => {
+    const row = document.createElement("label");
+    row.className = "check";
+    row.title = t.tab.url;
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = t.chosen;
+    input.addEventListener("change", () => {
+      t.chosen = input.checked;
+      countTabs();
+    });
+    const box = document.createElement("span");
+    box.className = "box";
+    const icon = document.createElement("img");
+    icon.alt = "";
+    icon.src = t.tab.favIconUrl || "icons/icon16.png";
+    icon.onerror = () => {
+      icon.onerror = null;
+      icon.src = "icons/icon16.png";
+    };
+    const name = document.createElement("span");
+    name.className = "name";
+    name.textContent = t.tab.title || t.tab.url;
+    row.append(input, box, icon, name);
+    if (t.saved) {
+      const pill = document.createElement("span");
+      pill.className = "saved";
+      pill.textContent = "Saved";
+      row.append(pill);
+    }
+    return row;
+  });
+  $("tab-list").replaceChildren(...rows);
+  countTabs();
+}
+
+function countTabs() {
+  const tabs = scopedTabs();
+  const n = tabs.filter((t) => t.chosen).length;
+  const already = tabs.filter((t) => t.saved).length;
+  $("tabs-sub").textContent = `${n} of ${tabs.length} chosen` + (already ? ` \u00b7 ${already} already saved` : "");
+  $("tabs-save").textContent = n === 1 ? "Save 1 tab" : `Save ${n} tabs`;
+  $("tabs-save").disabled = n === 0;
+}
+
+$("scope").addEventListener("change", drawTabs);
+for (const [id, on] of [["tabs-all", true], ["tabs-none", false]]) {
+  $(id).addEventListener("click", () => {
+    for (const t of scopedTabs()) t.chosen = on;
+    drawTabs();
+  });
+}
+$("tabs-cancel").addEventListener("click", () => window.close());
+
+$("tabs-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const picked = scopedTabs().filter((t) => t.chosen);
+  if (!picked.length) return;
+  busy(true);
+  $("tabs-error").hidden = true;
+  const parent = $("tabs-parent").value;
+  const answer = await ask({
+    cmd: "save_tabs",
+    folder: $("tabs-folder").value,
+    parent_id: parent ? Number(parent) : null,
+    read_later: $("tabs-read-later").checked,
+    tabs: picked.map((t) => ({ url: t.tab.url, title: t.tab.title || "" })),
+  });
+  if (!answer.ok) {
+    $("tabs-error").textContent = answer.error;
+    $("tabs-error").hidden = false;
+    busy(false);
+    return;
+  }
+  for (const t of picked) {
+    const tabId = t.tab.active ? t.tab.id : undefined;
+    chrome.runtime.sendMessage({ type: "changed", url: t.tab.url, saved: true, tabId }).catch(() => {});
+  }
+  showDone(answer.saved === 1 ? "Saved 1 tab" : `Saved ${answer.saved} tabs`, `In ${answer.folder}`);
 });
 
 start();

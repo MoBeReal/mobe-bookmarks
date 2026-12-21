@@ -5,7 +5,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, ScrollArea, Sense, Ui, Vec2,
 };
 
-use super::{Action, BookmarkApp, DeleteTarget, count_label};
+use super::{Action, BookmarkApp, DeleteTarget, ROW_GAP, ROW_HEIGHT, count_label};
 use crate::db;
 use crate::theme;
 use crate::widgets::{self, Icon};
@@ -55,18 +55,29 @@ impl BookmarkApp {
             });
             return;
         }
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            for f in folders {
-                let n = self.lib.trash_folder_count(f.id);
-                let mut detail = if n == 0 { "Folder".to_string() } else { format!("Folder  ·  {}", count_label(n)) };
-                if let Some(parent) = f.parent_id.filter(|p| self.lib.folder_any(*p).is_some()) {
-                    detail += &format!("  ·  was in {}", self.lib.folder_path(parent));
+        // Only the rows in view are drawn, however full the Trash is.
+        ScrollArea::vertical().id_salt("trash").auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+            let step = ROW_HEIGHT + ROW_GAP;
+            let total = folders.len() + bookmarks.len();
+            ui.set_height(total as f32 * step + 16.0);
+            let origin = ui.max_rect().min;
+            let width = ui.available_width();
+            let first = (viewport.min.y / step).max(0.0) as usize;
+            let last = ((viewport.max.y / step).max(0.0) as usize + 1).min(total);
+            for i in first..last {
+                let rect = Rect::from_min_size(origin + Vec2::new(0.0, i as f32 * step), Vec2::new(width, ROW_HEIGHT));
+                if let Some(f) = folders.get(i) {
+                    let n = self.lib.trash_folder_count(f.id);
+                    let mut detail =
+                        if n == 0 { "Folder".to_string() } else { format!("Folder  ·  {}", count_label(n)) };
+                    if let Some(parent) = f.parent_id.filter(|p| self.lib.folder_any(*p).is_some()) {
+                        detail += &format!("  ·  was in {}", self.lib.folder_path(parent));
+                    }
+                    detail += &format!("  ·  deleted {}", when(f.deleted_at));
+                    trash_row(ui, rect, Item::Folder(f.id), &f.name, &detail, None, actions);
+                    continue;
                 }
-                detail += &format!("  ·  deleted {}", when(f.deleted_at));
-                trash_row(ui, Item::Folder(f.id), &f.name, &detail, None, actions);
-            }
-            for b in bookmarks {
+                let b = bookmarks[i - folders.len()];
                 let domain = db::domain_of(&b.url);
                 let mut detail = domain.clone();
                 if let Some(folder) = b.folder_id.filter(|f| self.lib.folder_any(*f).is_some()) {
@@ -75,10 +86,9 @@ impl BookmarkApp {
                 detail += &format!("  ·  deleted {}", when(b.deleted_at));
                 let tile = theme::domain_colors(&domain);
                 let letter = domain.chars().next().unwrap_or('?');
-                trash_row(ui, Item::Bookmark(b.id), &b.title, &detail, Some((letter, tile)), actions)
+                trash_row(ui, rect, Item::Bookmark(b.id), &b.title, &detail, Some((letter, tile)), actions)
                     .on_hover_text_at_pointer(&b.url);
             }
-            ui.add_space(16.0);
         });
     }
 }
@@ -86,14 +96,18 @@ impl BookmarkApp {
 /// One row in the Trash. `tile` is (letter, colours) for bookmarks; folders get a folder icon.
 fn trash_row(
     ui: &mut Ui,
+    rect: Rect,
     item: Item,
     title: &str,
     detail: &str,
     tile: Option<(char, (Color32, Color32))>,
     actions: &mut Vec<Action>,
 ) -> egui::Response {
-    let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 56.0), Sense::click());
+    let id = match item {
+        Item::Folder(id) => egui::Id::unique(("trash_folder", id)),
+        Item::Bookmark(id) => egui::Id::unique(("trash_bookmark", id)),
+    };
+    let resp = ui.interact(rect, id, Sense::click());
     // contains_pointer, not hovered: the row stops counting as "hovered" while a button
     // inside it has the mouse, which would make the buttons disappear under the pointer.
     let hovered = resp.contains_pointer() || resp.context_menu_opened();

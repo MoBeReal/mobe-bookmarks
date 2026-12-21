@@ -127,6 +127,8 @@ pub struct Library {
     /// Everything in the Trash.
     pub trash_folders: Vec<Folder>,
     pub trash_bookmarks: Vec<Bookmark>,
+    /// Where each bookmark is in `bookmarks`, so finding one doesn't search the whole list.
+    index: HashMap<Id, usize>,
 }
 
 impl Library {
@@ -137,7 +139,7 @@ impl Library {
         self.tags.iter().find(|t| t.id == id)
     }
     pub fn bookmark(&self, id: Id) -> Option<&Bookmark> {
-        self.bookmarks.iter().find(|b| b.id == id)
+        self.index.get(&id).and_then(|i| self.bookmarks.get(*i))
     }
 
     /// Child folders of `parent` (None = top level), sorted by name.
@@ -475,7 +477,8 @@ impl Db {
 
         let (trash_bookmarks, bookmarks): (Vec<Bookmark>, Vec<Bookmark>) =
             bookmarks.into_iter().partition(|b: &Bookmark| b.deleted_at.is_some());
-        Ok(Library { folders, bookmarks, tags, trash_folders, trash_bookmarks })
+        let index = bookmarks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        Ok(Library { folders, bookmarks, tags, trash_folders, trash_bookmarks, index })
     }
 
     // ---- bookmarks ------------------------------------------------------
@@ -581,6 +584,28 @@ impl Db {
     pub fn add_folder(&self, parent: Option<Id>, name: &str) -> rusqlite::Result<Id> {
         self.conn.execute("INSERT INTO folders (parent_id, name) VALUES (?1, ?2)", params![parent, name])?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Creates a folder holding these (title, address) pages, in this order.
+    pub fn add_folder_of_pages(
+        &mut self,
+        parent: Option<Id>,
+        name: &str,
+        pages: &[(String, String)],
+        read_state: ReadState,
+    ) -> rusqlite::Result<Id> {
+        let tx = self.conn.transaction()?;
+        tx.execute("INSERT INTO folders (parent_id, name) VALUES (?1, ?2)", params![parent, name])?;
+        let folder = tx.last_insert_rowid();
+        for (i, (title, url)) in pages.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO bookmarks (folder_id, title, url, notes, read_state, added_at, position)
+                 VALUES (?1, ?2, ?3, '', ?4, ?5, ?6)",
+                params![folder, title, url, read_state.to_i64(), now(), i as i64],
+            )?;
+        }
+        tx.commit()?;
+        Ok(folder)
     }
 
     pub fn rename_folder(&self, id: Id, name: &str) -> rusqlite::Result<()> {

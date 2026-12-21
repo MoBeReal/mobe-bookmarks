@@ -134,6 +134,15 @@ textarea.field { resize: vertical; min-height: 56px; }
   background: var(--danger-bg); color: var(--danger); font-size: 12px;
 }
 
+/* ---- save all tabs ---- */
+.all-tabs-btn { display: block; margin: 14px auto 0; }
+.tab-list { max-height: 190px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; padding: 4px; }
+.tab-list .check { margin: 0; padding: 4px 6px; border-radius: 6px; position: relative; }
+.tab-list .check:hover { background: var(--field); }
+.tab-list img { width: 16px; height: 16px; flex: none; }
+.tab-list .name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tab-list .saved { flex: none; font-size: 11px; color: var(--success); background: var(--success-bg); border-radius: 99px; padding: 0 7px; }
+
 /* ---- messages ---- */
 .message { text-align: center; padding: 26px 24px 24px; }
 .logo { width: 40px; height: 40px; }

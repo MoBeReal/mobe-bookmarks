@@ -10,8 +10,10 @@ pub mod export;
 pub mod favicons;
 pub mod importer;
 pub mod linkcheck;
+pub mod search;
 pub mod sessions;
 pub mod theme;
+pub mod updates;
 pub mod widgets;
 
 use std::path::PathBuf;

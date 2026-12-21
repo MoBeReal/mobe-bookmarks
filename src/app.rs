@@ -1,6 +1,8 @@
 //! The main window: sidebar, bookmark list and dialogs.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Key, Layout, Margin, Pos2, Rect, RichText,
@@ -17,6 +19,7 @@ mod icons;
 mod import_ui;
 mod links_ui;
 mod trash_ui;
+mod update_ui;
 use import_ui::ImportState;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -212,6 +215,7 @@ enum Dialog {
     Import(Box<ImportState>),
     Backups(Box<backup_ui::BackupsState>),
     Browser(Box<browser_ui::BrowserState>),
+    Updates,
 }
 
 #[derive(Clone, Copy)]
@@ -261,6 +265,7 @@ enum Action {
         shift: bool,
     },
     SelectAll,
+    Step(Step, bool),
     OpenMany(Vec<Id>),
     TrashMany(Vec<Id>),
     SetReadState(Vec<Id>, ReadState),
@@ -289,6 +294,7 @@ enum Action {
     CycleTheme,
     OpenBackups,
     OpenBrowser,
+    OpenUpdates,
     AskDeleteUnsorted,
     RestoreBookmark(Id),
     RestoreFolder(Id),
@@ -310,9 +316,61 @@ struct Toast {
     undo: Option<TrashReceipt>,
 }
 
+/// Everything the list depends on; when it changes, the list is worked out again.
+#[derive(PartialEq, Eq)]
+struct ListKey {
+    revision: u64,
+    view: View,
+    search: String,
+    sort: Sort,
+    show_read: bool,
+    problem_filter: ProblemFilter,
+    /// Start of the "Recently added" period (it moves at midnight).
+    since: i64,
+}
+
+const ROW_HEIGHT: f32 = 56.0;
+const ROW_GAP: f32 = 2.0;
+const DAY_HEIGHT: f32 = 26.0;
+
+/// The bookmarks in the list and where each one goes, so only those in view are drawn.
+#[derive(Default)]
+struct ListData {
+    ids: Vec<Id>,
+    /// Top of each row.
+    tops: Vec<f32>,
+    /// Day headings in "Recently added": (top, day, how many bookmarks).
+    days: Vec<(f32, String, usize)>,
+    height: f32,
+}
+
+/// Moves in the list with the keyboard.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    First,
+    Last,
+}
+
 pub struct BookmarkApp {
     db: Db,
     lib: Library,
+    /// Goes up each time `lib` is loaded again.
+    revision: u64,
+    list_cache: RefCell<Option<(ListKey, Rc<ListData>)>>,
+    /// Sidebar numbers that take a while to count: extra copies, and bookmarks per folder.
+    extra_copies: usize,
+    folder_counts: HashMap<Id, usize>,
+    /// The row the keyboard is on, and a row to bring into view.
+    cursor: Option<Id>,
+    scroll_to: Option<Id>,
+    /// Go back to the top of the list (another view or search).
+    scroll_top: bool,
+    /// How many rows fit in the window.
+    page_rows: usize,
     view: View,
     search: String,
     sort: Sort,
@@ -333,8 +391,9 @@ pub struct BookmarkApp {
     recent: RecentPeriod,
     theme_choice: theme::ThemeChoice,
     /// Website icons (inside a RefCell: rows are drawn through `&self`).
-    icons: std::cell::RefCell<icons::IconCache>,
+    icons: RefCell<icons::IconCache>,
     show_icons: bool,
+    updates: update_ui::Updates,
     /// Last seen database version, to notice bookmarks saved from the browser.
     db_version: i64,
     /// Last "saved from your browser" message already shown.
@@ -342,11 +401,28 @@ pub struct BookmarkApp {
     /// The theme last applied (true = dark), so it is only redone when it changes.
     applied_dark: Option<bool>,
     focus_search: bool,
+    /// Take the keyboard out of the search box, so it moves in the list.
+    leave_search: bool,
 }
 
 impl BookmarkApp {
     pub fn new(cc: &eframe::CreationContext<'_>, db: Db) -> Self {
-        theme::install_fonts(&cc.egui_ctx);
+        // Once a day, keep a copy of everything.
+        let backup_error = crate::backups::daily(&db).err();
+        let mut app = Self::with_db(&cc.egui_ctx, db);
+        browser_ui::watch_database(cc.egui_ctx.clone(), app.db.path().to_path_buf());
+        // Keep the extension's files and the helper up to date with this version.
+        std::thread::spawn(crate::browsers::refresh_if_connected);
+        app.daily_update_check(&cc.egui_ctx);
+        if let Some(e) = backup_error {
+            app.notify_error(e);
+        }
+        app
+    }
+
+    /// The app without its background work (also used by the tests).
+    fn with_db(ctx: &egui::Context, db: Db) -> Self {
+        theme::install_fonts(ctx);
         let theme_choice = theme::ThemeChoice::from_key(&db.setting("theme").unwrap_or_default());
         let sort = Sort::from_key(&db.setting("sort").unwrap_or_default());
         let recent = RecentPeriod::from_key(&db.setting("recent").unwrap_or_default());
@@ -354,11 +430,18 @@ impl BookmarkApp {
         let icons = icons::IconCache::new(db.favicons().unwrap_or_default());
         let lib = db.load().unwrap_or_default();
         let expanded = lib.folders.iter().map(|f| f.id).collect();
-        // Once a day, keep a copy of everything.
-        let backup_error = crate::backups::daily(&db).err();
+        let updates = update_ui::Updates::new(&db);
         let mut app = Self {
             db,
             lib,
+            revision: 0,
+            list_cache: RefCell::new(None),
+            extra_copies: 0,
+            folder_counts: HashMap::new(),
+            cursor: None,
+            scroll_to: None,
+            scroll_top: false,
+            page_rows: 10,
             view: View::All,
             search: String::new(),
             sort,
@@ -377,19 +460,21 @@ impl BookmarkApp {
             applied_dark: None,
             icons,
             show_icons,
+            updates,
             db_version: 0,
             browser_seen: None,
             focus_search: false,
+            leave_search: false,
         };
+        app.count_for_sidebar();
         app.db_version = app.db.data_version();
         app.browser_seen = app.db.setting(crate::bridge::LAST_SAVED_SETTING);
-        browser_ui::watch_database(cc.egui_ctx.clone(), app.db.path().to_path_buf());
-        // Keep the extension's files and the helper up to date with this version.
-        std::thread::spawn(crate::browsers::refresh_if_connected);
-        if let Some(e) = backup_error {
-            app.notify_error(e);
-        }
         app
+    }
+
+    fn count_for_sidebar(&mut self) {
+        self.extra_copies = self.lib.duplicate_groups().values().map(|ids| ids.len() - 1).sum();
+        self.folder_counts = self.lib.folder_counts();
     }
 
     fn reload(&mut self) {
@@ -397,6 +482,8 @@ impl BookmarkApp {
             Ok(lib) => self.lib = lib,
             Err(e) => self.notify_error(format!("Could not read the database: {e}")),
         }
+        self.revision += 1;
+        self.count_for_sidebar();
         let lib = &self.lib;
         self.selected.retain(|id| lib.bookmark(*id).is_some());
         let view_gone = match self.view {
@@ -459,10 +546,63 @@ impl BookmarkApp {
     // Which bookmarks to show
     // ---------------------------------------------------------------------
 
+    /// What the list shows. Worked out again only when something it depends on has changed.
+    fn list(&self) -> Rc<ListData> {
+        let key = ListKey {
+            revision: self.revision,
+            view: self.view,
+            search: self.search.trim().to_string(),
+            sort: self.sort,
+            show_read: self.show_read,
+            problem_filter: self.problem_filter,
+            since: self.recent.since(),
+        };
+        let mut cache = self.list_cache.borrow_mut();
+        if let Some((k, data)) = cache.as_ref()
+            && *k == key
+        {
+            return data.clone();
+        }
+        let list = self.visible_bookmarks();
+        let searching = !key.search.is_empty();
+        let by_day = self.view == View::Recent && !searching;
+        let grouped = self.view == View::Duplicates && !searching;
+        let mut data = ListData::default();
+        let mut last = String::new();
+        for b in list {
+            if by_day {
+                let day = day_label(b.added_at);
+                if day != last {
+                    if !last.is_empty() {
+                        data.height += 10.0;
+                    }
+                    data.days.push((data.height, day.clone(), 0));
+                    data.height += DAY_HEIGHT;
+                    last = day;
+                }
+                if let Some(d) = data.days.last_mut() {
+                    d.2 += 1;
+                }
+            } else if grouped {
+                // A little space between each group of copies.
+                let key = db::url_key(&b.url);
+                if !last.is_empty() && key != last {
+                    data.height += 12.0;
+                }
+                last = key;
+            }
+            data.ids.push(b.id);
+            data.tops.push(data.height);
+            data.height += ROW_HEIGHT + ROW_GAP;
+        }
+        let data = Rc::new(data);
+        *cache = Some((key, data.clone()));
+        data
+    }
+
     fn visible_bookmarks(&self) -> Vec<&Bookmark> {
-        let query = self.search.trim().to_lowercase();
-        let mut list: Vec<&Bookmark> = if !query.is_empty() {
-            self.lib.bookmarks.iter().filter(|b| self.matches(b, &query)).collect()
+        let mut list: Vec<&Bookmark> = if !self.search.trim().is_empty() {
+            crate::search::run(&self.lib, &self.search)
         } else {
             match self.view {
                 View::All => self.lib.bookmarks.iter().collect(),
@@ -524,7 +664,7 @@ impl BookmarkApp {
         match self.sort {
             Sort::Newest => list.sort_by(|a, b| b.added_at.cmp(&a.added_at).then(b.id.cmp(&a.id))),
             Sort::Oldest => list.sort_by(|a, b| a.added_at.cmp(&b.added_at).then(a.id.cmp(&b.id))),
-            Sort::Title => list.sort_by_key(|b| b.title.to_lowercase()),
+            Sort::Title => list.sort_by_cached_key(|b| b.title.to_lowercase()),
             Sort::Custom => {
                 // Folder by folder (a folder's own bookmarks before its subfolders'), then as arranged.
                 list.sort_by_cached_key(|b| {
@@ -533,13 +673,6 @@ impl BookmarkApp {
             }
         }
         list
-    }
-
-    fn matches(&self, b: &Bookmark, q: &str) -> bool {
-        b.title.to_lowercase().contains(q)
-            || b.url.to_lowercase().contains(q)
-            || b.notes.to_lowercase().contains(q)
-            || b.tag_ids.iter().any(|t| self.lib.tag(*t).is_some_and(|t| t.name.to_lowercase().contains(q)))
     }
 
     fn view_title(&self) -> String {
@@ -614,7 +747,7 @@ impl BookmarkApp {
         if unsorted > 0 || self.view == View::Unsorted || dragging_bookmarks {
             nav(ui, Icon::Inbox, "Unsorted", unsorted, View::Unsorted, Some(DropTarget::Unsorted));
         }
-        let extra_copies: usize = self.lib.duplicate_groups().values().map(|ids| ids.len() - 1).sum();
+        let extra_copies = self.extra_copies;
         if extra_copies > 0 || self.view == View::Duplicates {
             nav(ui, Icon::Copies, "Duplicates", extra_copies, View::Duplicates, None);
         }
@@ -625,7 +758,7 @@ impl BookmarkApp {
         }
         nav(ui, Icon::Trash, "Trash", self.lib.trash_bookmarks.len(), View::Trash, Some(DropTarget::Trash));
 
-        let footer_h = 144.0;
+        let footer_h = 184.0;
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .max_height((ui.available_height() - footer_h).max(60.0))
@@ -638,14 +771,14 @@ impl BookmarkApp {
                 }
                 self.handle_drop(&header.row, DropTarget::TopLevel, actions);
 
-                let counts = self.lib.folder_counts();
+                let counts = &self.folder_counts;
                 if self.lib.folders.is_empty() {
                     ui.horizontal(|ui| {
                         ui.add_space(10.0);
                         ui.label(RichText::new("No folders yet").size(13.0).color(theme::p().text_3));
                     });
                 }
-                self.folder_rows(ui, None, 0, &counts, searching, drag.as_deref(), actions);
+                self.folder_rows(ui, None, 0, counts, searching, drag.as_deref(), actions);
 
                 let header = widgets::section_header(ui, "Tags", Some("New tag"), false);
                 if header.add.is_some_and(|a| a.clicked()) {
@@ -746,6 +879,9 @@ impl BookmarkApp {
         if r.row.on_hover_text("Click to switch: same as Windows → light → dark").clicked() {
             actions.push(Action::CycleTheme);
         }
+        if self.version_line(ui) {
+            actions.push(Action::OpenUpdates);
+        }
     }
 
     /// Whether `target` would accept what is being dragged.
@@ -798,7 +934,7 @@ impl BookmarkApp {
         ui: &mut Ui,
         parent: Option<Id>,
         depth: usize,
-        counts: &std::collections::HashMap<Id, usize>,
+        counts: &HashMap<Id, usize>,
         searching: bool,
         drag: Option<&Drag>,
         actions: &mut Vec<Action>,
@@ -868,6 +1004,17 @@ impl BookmarkApp {
             if search.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                 self.search.clear();
             }
+            if search.changed() {
+                self.scroll_top = true;
+            }
+            // Down goes from the search box to the results.
+            if search.has_focus() && ui.input(|i| i.key_pressed(Key::ArrowDown)) {
+                self.leave_search = true;
+                actions.push(Action::Step(Step::First, false));
+            }
+            if self.search.is_empty() {
+                search.on_hover_text_at_pointer(crate::search::HELP);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if widgets::primary_button(ui, "+  Add bookmark").on_hover_text("Ctrl+N").clicked() {
                     actions.push(Action::AddBookmark);
@@ -882,7 +1029,8 @@ impl BookmarkApp {
             ui.add_space(6.0);
         }
 
-        let count = self.visible_bookmarks().len();
+        let data = self.list();
+        let count = data.ids.len();
 
         // Title row
         ui.horizontal(|ui| {
@@ -1026,58 +1174,49 @@ impl BookmarkApp {
             self.trash_list(ui, actions);
             return;
         }
-        let list = self.visible_bookmarks();
-        if list.is_empty() {
+        if data.ids.is_empty() {
             self.empty_state(ui, actions);
             return;
         }
 
-        let ids: Vec<Id> = list.iter().map(|b| b.id).collect();
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            let grouped = self.view == View::Duplicates && self.search.trim().is_empty();
-            let by_day = self.view == View::Recent && self.search.trim().is_empty();
-            let day_counts: std::collections::HashMap<String, usize> = if by_day {
-                let mut counts = std::collections::HashMap::new();
-                for b in ids.iter().filter_map(|id| self.lib.bookmark(*id)) {
-                    *counts.entry(day_label(b.added_at)).or_insert(0) += 1;
+        self.page_rows = ((ui.available_height() / (ROW_HEIGHT + ROW_GAP)) as usize).max(2) - 1;
+        let scroll_to = self.scroll_to.take().and_then(|id| data.ids.iter().position(|x| *x == id));
+        let mut area = ScrollArea::vertical().auto_shrink([false, false]);
+        if std::mem::take(&mut self.scroll_top) {
+            area = area.vertical_scroll_offset(0.0);
+        }
+        area.show_viewport(ui, |ui, viewport| {
+            ui.set_height(data.height + 16.0);
+            let origin = ui.max_rect().min;
+            let width = ui.available_width();
+            let row =
+                |i: usize| Rect::from_min_size(origin + Vec2::new(0.0, data.tops[i]), Vec2::new(width, ROW_HEIGHT));
+            if let Some(i) = scroll_to {
+                // The first row brings its day heading along.
+                let r = if i == 0 { row(i).with_min_y(origin.y) } else { row(i) };
+                ui.scroll_to_rect(r.expand2(Vec2::new(0.0, 4.0)), None);
+            }
+            for (top, day, n) in &data.days {
+                if top + DAY_HEIGHT < viewport.min.y || *top > viewport.max.y {
+                    continue;
                 }
-                counts
-            } else {
-                Default::default()
-            };
-            let mut last_key = String::new();
-            let mut last_day = String::new();
-            for id in ids {
-                if let Some(b) = self.lib.bookmark(id) {
-                    if by_day {
-                        let day = day_label(b.added_at);
-                        if day != last_day {
-                            if !last_day.is_empty() {
-                                ui.add_space(10.0);
-                            }
-                            ui.horizontal(|ui| {
-                                ui.add_space(12.0);
-                                ui.label(RichText::new(&day).font(theme::semibold(13.0)).color(theme::p().text));
-                                let n = day_counts.get(&day).copied().unwrap_or(0);
-                                ui.label(RichText::new(count_label(n)).size(12.5).color(theme::p().text_3));
-                            });
-                            ui.add_space(4.0);
-                            last_day = day;
-                        }
-                    }
-                    if grouped {
-                        // A little space between each group of copies.
-                        let key = db::url_key(&b.url);
-                        if !last_key.is_empty() && key != last_key {
-                            ui.add_space(12.0);
-                        }
-                        last_key = key;
-                    }
-                    self.bookmark_row(ui, b, actions);
+                let day = widgets::text_galley(ui, day, theme::semibold(13.0), theme::p().text);
+                let n = widgets::text_galley(ui, &count_label(*n), FontId::proportional(12.5), theme::p().text_3);
+                let pos = origin + Vec2::new(12.0, top + 2.0);
+                let next = pos + Vec2::new(day.size().x + 10.0, (day.size().y - n.size().y) / 2.0);
+                ui.painter().galley(pos, day, theme::p().text);
+                ui.painter().galley(next, n, theme::p().text_3);
+            }
+            // Only the rows in view are drawn, however long the list is.
+            let first = data.tops.partition_point(|t| t + ROW_HEIGHT < viewport.min.y);
+            for i in first..data.ids.len() {
+                if data.tops[i] > viewport.max.y {
+                    break;
+                }
+                if let Some(b) = self.lib.bookmark(data.ids[i]) {
+                    self.bookmark_row(ui, row(i), b, actions);
                 }
             }
-            ui.add_space(16.0);
         });
     }
 
@@ -1085,7 +1224,10 @@ impl BookmarkApp {
         ui.add_space(60.0);
         ui.vertical_centered(|ui| {
             let (title, hint) = if !self.search.trim().is_empty() {
-                ("No matches", "Try a different word, or clear the search with Esc.")
+                (
+                    "No matches",
+                    "Try other words, or clear the search with Esc. Filters: tag:  folder:  site:  is:unread  is:broken",
+                )
             } else {
                 match self.view {
                     View::ReadLater => (
@@ -1140,9 +1282,9 @@ impl BookmarkApp {
         });
     }
 
-    fn bookmark_row(&self, ui: &mut Ui, b: &Bookmark, actions: &mut Vec<Action>) {
-        let width = ui.available_width();
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 56.0), Sense::click_and_drag());
+    fn bookmark_row(&self, ui: &mut Ui, rect: Rect, b: &Bookmark, actions: &mut Vec<Action>) {
+        // The id follows the bookmark, not its place in the list, so scrolling doesn't mix them up.
+        let resp = ui.interact(rect, egui::Id::unique(("bookmark", b.id)), Sense::click_and_drag());
         let selected = self.selected.contains(&b.id);
         let drag = egui::DragAndDrop::payload::<Drag>(ui.ctx());
         // Dropping other bookmarks onto this one puts them all in a new folder. In custom order,
@@ -1346,8 +1488,8 @@ impl BookmarkApp {
             actions.push(Action::Select { id: b.id, ctrl: false, shift: false });
         }
         // With several selected, the menu acts on all of them.
-        let targets = if selected && self.selected.len() > 1 { self.selected_in_order() } else { vec![b.id] };
         resp.context_menu(|ui| {
+            let targets = if selected && self.selected.len() > 1 { self.selected_in_order() } else { vec![b.id] };
             if targets.len() > 1 {
                 self.multi_menu(ui, &targets, actions);
             } else {
@@ -1357,20 +1499,46 @@ impl BookmarkApp {
     }
 
     fn visible_ids(&self) -> Vec<Id> {
-        self.visible_bookmarks().iter().map(|b| b.id).collect()
+        self.list().ids.clone()
     }
 
     /// The selected bookmarks, in the order they appear in the list.
     fn selected_in_order(&self) -> Vec<Id> {
-        let mut ids: Vec<Id> =
-            self.visible_bookmarks().iter().map(|b| b.id).filter(|id| self.selected.contains(id)).collect();
+        let selected: HashSet<Id> = self.selected.iter().copied().collect();
+        let mut ids: Vec<Id> = self.list().ids.iter().copied().filter(|id| selected.contains(id)).collect();
         // Selected rows that are no longer visible (e.g. after a search) still come along.
-        for id in &self.selected {
-            if !ids.contains(id) && self.lib.bookmark(*id).is_some() {
-                ids.push(*id);
+        let listed: HashSet<Id> = ids.iter().copied().collect();
+        ids.extend(self.selected.iter().copied().filter(|id| !listed.contains(id) && self.lib.bookmark(*id).is_some()));
+        ids
+    }
+
+    /// Moves the selection with the keyboard; `extend` (Shift) selects everything on the way.
+    fn step(&mut self, step: Step, extend: bool) {
+        let data = self.list();
+        let Some(last) = data.ids.len().checked_sub(1) else { return };
+        let find = |id: Option<Id>| id.and_then(|id| data.ids.iter().position(|x| *x == id));
+        let current = find(self.cursor.filter(|c| self.selected.contains(c))).or(find(self.selected.last().copied()));
+        let page = self.page_rows;
+        let next = match (step, current) {
+            (Step::First, _) => 0,
+            (Step::Last, _) => last,
+            (Step::Up | Step::PageUp, None) => last,
+            (Step::Down | Step::PageDown, None) => 0,
+            (Step::Up, Some(i)) => i.saturating_sub(1),
+            (Step::Down, Some(i)) => (i + 1).min(last),
+            (Step::PageUp, Some(i)) => i.saturating_sub(page),
+            (Step::PageDown, Some(i)) => (i + page).min(last),
+        };
+        let id = data.ids[next];
+        match find(self.anchor).filter(|_| extend && !self.selected.is_empty()) {
+            Some(a) => self.selected = data.ids[a.min(next)..=a.max(next)].to_vec(),
+            None => {
+                self.selected = vec![id];
+                self.anchor = Some(id);
             }
         }
-        ids
+        self.cursor = Some(id);
+        self.scroll_to = Some(id);
     }
 
     fn move_to_menu(&self, ui: &mut Ui, ids: &[Id], current: Option<Option<Id>>, actions: &mut Vec<Action>) {
@@ -1511,11 +1679,14 @@ impl BookmarkApp {
                 }
                 self.view = view;
                 self.search.clear();
+                self.scroll_top = true;
             }
+            Action::Step(step, extend) => self.step(step, extend),
             Action::Select { id, ctrl, shift } => {
+                self.cursor = Some(id);
                 if shift && let Some(anchor) = self.anchor {
                     // Select everything between the anchor and this row, in list order.
-                    let order: Vec<Id> = self.visible_bookmarks().iter().map(|b| b.id).collect();
+                    let order = self.visible_ids();
                     if let (Some(a), Some(b)) =
                         (order.iter().position(|x| *x == anchor), order.iter().position(|x| *x == id))
                     {
@@ -1523,11 +1694,8 @@ impl BookmarkApp {
                         if !ctrl {
                             self.selected.clear();
                         }
-                        for x in &order[lo..=hi] {
-                            if !self.selected.contains(x) {
-                                self.selected.push(*x);
-                            }
-                        }
+                        let already: HashSet<Id> = self.selected.iter().copied().collect();
+                        self.selected.extend(order[lo..=hi].iter().filter(|x| !already.contains(x)));
                     }
                 } else if ctrl {
                     if let Some(pos) = self.selected.iter().position(|x| *x == id) {
@@ -1542,7 +1710,7 @@ impl BookmarkApp {
                 }
             }
             Action::SelectAll => {
-                self.selected = self.visible_bookmarks().iter().map(|b| b.id).collect();
+                self.selected = self.visible_ids();
             }
             Action::OpenMany(ids) => {
                 for id in ids {
@@ -1913,6 +2081,10 @@ impl BookmarkApp {
                     self.expanded.insert(id);
                 }
             }
+            Action::OpenUpdates => {
+                self.updates_opened();
+                self.dialog = Some(Dialog::Updates);
+            }
             Action::OpenBrowser => {
                 self.dialog = Some(Dialog::Browser(Box::new(browser_ui::BrowserState::open())));
             }
@@ -1952,6 +2124,7 @@ impl BookmarkApp {
             Dialog::Merge { .. } => "merge",
             Dialog::Backups(_) => "backups",
             Dialog::Browser(_) => "browser",
+            Dialog::Updates => "updates",
         };
         let resp = egui::Modal::new(egui::Id::unique(("dialog", kind)))
             .frame(frame)
@@ -1970,6 +2143,7 @@ impl BookmarkApp {
                 Dialog::Import(st) => self.import_dialog(ui, st),
                 Dialog::Backups(st) => self.backups_dialog(ui, st),
                 Dialog::Browser(st) => self.browser_dialog(ui, st),
+                Dialog::Updates => self.updates_dialog(ui),
                 Dialog::Merge { target, dragged, name, error, focus_first } => {
                     self.merge_dialog(ui, *target, dragged, name, error, focus_first)
                 }
@@ -2543,6 +2717,8 @@ impl BookmarkApp {
             return;
         }
         let typing = ctx.memory(|m| m.focused().is_some());
+        // Asked before ctx.input: asking from inside it would wait forever for egui's own lock.
+        let dragging = egui::DragAndDrop::has_any_payload(ctx);
         ctx.input(|i| {
             if i.modifiers.command && i.key_pressed(Key::F) {
                 self.focus_search = true;
@@ -2556,8 +2732,22 @@ impl BookmarkApp {
             if i.modifiers.command && i.key_pressed(Key::A) {
                 actions.push(Action::SelectAll);
             }
+            if !i.modifiers.command && !i.modifiers.alt {
+                for (key, step) in [
+                    (Key::ArrowUp, Step::Up),
+                    (Key::ArrowDown, Step::Down),
+                    (Key::PageUp, Step::PageUp),
+                    (Key::PageDown, Step::PageDown),
+                    (Key::Home, Step::First),
+                    (Key::End, Step::Last),
+                ] {
+                    for _ in 0..i.num_presses(key) {
+                        actions.push(Action::Step(step, i.modifiers.shift));
+                    }
+                }
+            }
             if !self.selected.is_empty() {
-                if i.key_pressed(Key::Escape) && !egui::DragAndDrop::has_any_payload(ctx) {
+                if i.key_pressed(Key::Escape) && !dragging {
                     self.selected.clear();
                 }
                 if i.key_pressed(Key::Delete) {
@@ -2576,6 +2766,13 @@ impl BookmarkApp {
 
 impl eframe::App for BookmarkApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+
+impl BookmarkApp {
+    /// Draws one frame and carries out what the user asked for.
+    fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let dark = match self.theme_choice {
             theme::ThemeChoice::System => ctx.system_theme() == Some(egui::Theme::Dark),
@@ -2586,11 +2783,17 @@ impl eframe::App for BookmarkApp {
             theme::apply_style(&ctx, dark);
             self.applied_dark = Some(dark);
         }
+        if std::mem::take(&mut self.leave_search)
+            && let Some(id) = ctx.memory(|m| m.focused())
+        {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
         let mut actions = Vec::new();
         self.shortcuts(&ctx, &mut actions);
         self.poll_checker(&ctx);
         self.poll_icons(&ctx);
         self.check_outside_changes();
+        self.poll_updates();
 
         egui::Panel::left("sidebar")
             .exact_size(250.0)
@@ -2637,6 +2840,9 @@ fn short(text: &str) -> String {
         text.to_string()
     }
 }
+
+#[cfg(test)]
+mod ui_tests;
 
 #[cfg(test)]
 mod recent_tests {
