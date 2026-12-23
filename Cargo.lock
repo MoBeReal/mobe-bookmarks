@@ -2139,6 +2139,7 @@ dependencies = [
  "eframe",
  "encoding_rs",
  "image",
+ "raw-window-handle",
  "rfd",
  "rusqlite",
  "rustls",
@@ -2146,8 +2147,8 @@ dependencies = [
  "ureq",
  "url",
  "webbrowser",
- "window-vibrancy",
- "windows-version 0.101.0",
+ "windows-sys 0.61.2",
+ "windows-version",
  "winresource",
 ]
 
@@ -2341,7 +2342,6 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
- "objc2-quartz-core 0.3.2",
  "objc2-uniform-type-identifiers 0.3.2",
 ]
 
@@ -4486,24 +4486,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "window-vibrancy"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64baca8a2a9a22ca7dc48081d0e77fbbbfaf37b6bb4c442c7356624d5d53c4aa"
-dependencies = [
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-core-foundation",
- "objc2-foundation 0.3.2",
- "objc2-quartz-core 0.3.2",
- "raw-window-handle",
- "wayland-client",
- "wayland-protocols",
- "windows-sys 0.61.2",
- "windows-version 0.1.7",
-]
-
-[[package]]
 name = "windows"
 version = "0.62.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4673,15 +4655,6 @@ name = "windows-threading"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
-dependencies = [
- "windows-link 0.2.1",
-]
-
-[[package]]
-name = "windows-version"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4060a1da109b9d0326b7262c8e12c84df67cc0dbc9e33cf49e01ccc2eb63631"
 dependencies = [
  "windows-link 0.2.1",
 ]

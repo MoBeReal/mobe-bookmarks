@@ -91,12 +91,16 @@ impl BookmarkApp {
         note(
             ui,
             if !glass::backdrop_supported() {
-                "Slightly see-through menus and messages. On Windows 11, the desktop also shows softly \
-                 through the sidebar."
+                "Slightly see-through menus and messages. On Windows 11, whatever is behind the \
+                 window also shows softly through the sidebar."
             } else if self.glass && !self.see_through {
-                "Close and reopen the app to see the desktop softly through the sidebar."
+                "Close and reopen the app to see glass in the sidebar."
+            } else if self.glass && !glass::transparency_effects() {
+                "Transparency effects are off in Windows, so the sidebar can\u{2019}t be see-through. Turn them \
+                 on in Windows Settings > Personalization > Colors."
             } else {
-                "The desktop shows softly through the sidebar, and menus and messages are slightly see-through."
+                "Whatever is behind the window shows softly through the sidebar while the app is active. Menus \
+                 and messages are slightly see-through."
             },
         );
         ui.horizontal(|ui| {

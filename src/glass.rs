@@ -1,5 +1,5 @@
-//! Glass effects: on Windows 11, the desktop's colours show softly through the sidebar and the
-//! title bar ("Mica"). Everywhere, floating elements get a translucent, glassy look.
+//! Glass effects: on Windows 11, whatever is behind the window shows, blurred, through the
+//! sidebar and the title bar ("Acrylic"). Everywhere, floating elements get a translucent, glassy look.
 //!
 //! The backdrop needs a see-through window, which is set up when the app starts. Should a
 //! graphics driver not cope with that and the app not get as far as showing its window, the
@@ -10,16 +10,19 @@ use eframe::egui_wgpu::WgpuSetup;
 
 use crate::db::Db;
 
+#[cfg(windows)]
+mod win;
+
 /// "on" or "off"; on if never set.
 pub const SETTING: &str = "glass";
 /// Present from the start of the app until its window has been drawn a few times.
 const STARTING: &str = "glass_starting";
 
-/// Mica needs Windows 11.
+/// The backdrop needs Windows 11, version 22H2 or later.
 pub fn backdrop_supported() -> bool {
     #[cfg(windows)]
     {
-        windows_version::OsVersion::current().build >= 22000
+        windows_version::OsVersion::current().build >= 22621
     }
     #[cfg(not(windows))]
     {
@@ -64,15 +67,24 @@ pub fn see_through(options: &mut NativeOptions) {
     }
 }
 
-/// Puts the Mica backdrop behind the window (or takes it away). False if that isn't possible.
+/// Whether Windows itself has transparency effects switched on. Without them the glass is
+/// one solid colour.
+pub fn transparency_effects() -> bool {
+    #[cfg(windows)]
+    {
+        win::transparency_effects()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Puts the glass backdrop behind the window (or takes it away). False if that isn't possible.
 pub fn set_backdrop(frame: &eframe::Frame, on: bool, dark: bool) -> bool {
     #[cfg(windows)]
     {
-        if on {
-            window_vibrancy::apply_mica(frame, Some(dark)).is_ok()
-        } else {
-            window_vibrancy::clear_mica(frame).is_ok()
-        }
+        win::set_backdrop(frame, on, dark)
     }
     #[cfg(not(windows))]
     {

@@ -3070,7 +3070,7 @@ impl BookmarkApp {
         self.poll_offline(&ctx);
 
         // Enough colour of its own to stay readable over any desktop.
-        let see = if dark { 0.55 } else { 0.65 };
+        let see = if dark { 0.45 } else { 0.4 };
         let sidebar_fill =
             if self.backdrop { theme::p().sidebar_bg.gamma_multiply(see) } else { theme::p().sidebar_bg };
         egui::Panel::left("sidebar")

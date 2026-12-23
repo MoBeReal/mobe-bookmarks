@@ -33,7 +33,7 @@ To build it yourself instead, see [Build and run](#build-and-run).
   website, and tags named in the title.
 - **Reading list by age.** A menu shows only links added lately, or long ago. In the search box:
   `added:week`, `added:30d`, `added:2w`, and `added:>6m` for longer ago than that.
-- **Glass effects.** On Windows 11, the desktop shows softly through the sidebar and the title bar.
+- **Glass effects.** On Windows 11, whatever is behind the window shows softly through the sidebar and the title bar.
   Menus and messages are slightly see-through. If the app can't start this way on a computer, it
   turns glass off by itself.
 - **A bar for several selected bookmarks**, with reading list, move, tag and Trash.
