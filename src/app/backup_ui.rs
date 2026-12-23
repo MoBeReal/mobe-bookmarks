@@ -37,7 +37,7 @@ impl BackupsState {
     }
 }
 
-fn size(bytes: u64) -> String {
+pub(super) fn size(bytes: u64) -> String {
     if bytes >= 1_048_576 {
         format!("{:.1} MB", bytes as f64 / 1_048_576.0)
     } else {
@@ -50,7 +50,7 @@ impl BookmarkApp {
     pub(super) fn backups_dialog(&mut self, ui: &mut Ui, st: &mut BackupsState) -> bool {
         ui.set_width(540.0);
         let c = theme::p();
-        ui.label(RichText::new("Export, backups & icons").font(theme::semibold(19.0)).color(c.text));
+        ui.label(RichText::new("Export & backups").font(theme::semibold(19.0)).color(c.text));
         ui.add_space(10.0);
 
         // ---- Export ---------------------------------------------------------
@@ -121,7 +121,7 @@ impl BookmarkApp {
         if st.list.is_empty() {
             ui.label(RichText::new("No backups yet.").size(13.0).color(c.text_3));
         } else {
-            let list_h = (ui.ctx().content_rect().height() - 600.0).clamp(64.0, 190.0);
+            let list_h = (ui.ctx().content_rect().height() - 500.0).clamp(64.0, 240.0);
             ScrollArea::vertical().id_salt("backups").max_height(list_h).show(ui, |ui| {
                 for (i, b) in st.list.iter().enumerate() {
                     ui.horizontal(|ui| {
@@ -200,6 +200,9 @@ impl BookmarkApp {
             } else {
                 let r = self.db.restore_from(&backup.path);
                 if self.write(r).is_some() {
+                    crate::glass::started(&self.db);
+                    self.load_new_broken();
+                    self.tidy_offline();
                     self.view = View::All;
                     self.selected.clear();
                     self.search.clear();
@@ -216,35 +219,6 @@ impl BookmarkApp {
             st.list = backups::list(self.db.path());
         }
 
-        ui.add_space(14.0);
-        ui.separator();
-        ui.add_space(8.0);
-
-        // ---- Website icons --------------------------------------------------
-        ui.label(RichText::new("Website icons").font(theme::semibold(14.0)).color(c.text));
-        ui.horizontal(|ui| {
-            if widgets::checkbox(ui, &mut self.show_icons, "Show each website\u{2019}s icon").changed() {
-                let _ = self.db.set_setting("icons", if self.show_icons { "on" } else { "off" });
-            }
-            ui.add_space(8.0);
-            if widgets::ghost_button(ui, "Refresh icons")
-                .on_hover_text("Forget the saved icons and fetch them again")
-                .clicked()
-            {
-                let _ = self.db.clear_favicons();
-                self.icons.borrow_mut().clear();
-                st.message = Some(("Icons will be fetched again".into(), false));
-            }
-        });
-        ui.label(
-            RichText::new(
-                "Each site\u{2019}s icon is fetched once from the site and saved. Sites without one keep their \
-                 letter.",
-            )
-            .size(12.5)
-            .color(c.text_3),
-        );
-
         if let Some((msg, error)) = &st.message {
             ui.add_space(8.0);
             ui.label(RichText::new(msg).size(13.0).color(if *error { c.danger } else { c.accent_text }));
@@ -258,6 +232,7 @@ impl BookmarkApp {
     }
 }
 
+/// Opens a folder, or a file with its usual program.
 pub(super) fn open_folder(dir: &std::path::Path) {
     let program = if cfg!(windows) {
         "explorer"

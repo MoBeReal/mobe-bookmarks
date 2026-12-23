@@ -8,12 +8,16 @@ pub mod browsers;
 pub mod db;
 pub mod export;
 pub mod favicons;
+pub mod glass;
 pub mod importer;
 pub mod linkcheck;
+pub mod offline;
 pub mod search;
 pub mod sessions;
+pub mod suggest;
 pub mod theme;
 pub mod updates;
+pub mod wayback;
 pub mod widgets;
 
 use std::path::PathBuf;

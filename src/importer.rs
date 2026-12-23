@@ -31,6 +31,8 @@ pub struct Link {
     pub tags: Vec<String>,
     pub notes: String,
     pub read_state: crate::db::ReadState,
+    /// For an archived copy (our own JSON files only): the page's address before.
+    pub original_url: Option<String>,
 }
 
 /// A top-level group in a browser, such as "Bookmarks bar" or "Speed Dial".
@@ -690,6 +692,7 @@ fn json_link(b: &Value) -> Option<Node> {
             "read" => crate::db::ReadState::Read,
             _ => crate::db::ReadState::None,
         },
+        original_url: Some(s("original_url")).filter(|u| crate::db::is_supported_url(u)),
     }))
 }
 

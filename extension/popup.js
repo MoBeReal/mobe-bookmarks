@@ -50,7 +50,7 @@ async function start() {
     problem("This page can\u2019t be saved", "Only web pages (addresses starting with http or https) can be bookmarked.");
     return;
   }
-  info = await ask({ cmd: "info", url: tab.url });
+  info = await ask({ cmd: "info", url: tab.url, title: tab.title || "" });
   if (!info.ok) {
     if (info.notConnected) {
       problem("Connect MoBe Bookmarks first", "The extension saves pages through the MoBe Bookmarks app.", {
@@ -156,7 +156,24 @@ function tagStyle(name) {
   return `background:${bg};color:${fg}`;
 }
 
+/** Tags used for other pages of this website, or named in the title. */
+function drawSuggested() {
+  const free = (info.suggested || []).filter((n) => !chosen.some((c) => c.toLowerCase() === n.toLowerCase()));
+  const box = $("suggested");
+  box.replaceChildren(...free.map((name) => {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "chip";
+    chip.style.cssText = tagStyle(name);
+    chip.textContent = `+ ${name}`;
+    chip.addEventListener("click", () => addTag(name));
+    return chip;
+  }));
+  box.hidden = free.length === 0;
+}
+
 function drawChips() {
+  drawSuggested();
   const box = $("tags");
   for (const chip of box.querySelectorAll(".chip")) chip.remove();
   const input = $("tag-input");

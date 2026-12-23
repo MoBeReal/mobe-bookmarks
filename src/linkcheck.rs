@@ -54,13 +54,18 @@ const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 impl Checker {
     /// Starts checking `links` (bookmark id and address) in the background.
     pub fn start(links: Vec<(Id, String)>) -> Self {
+        Self::with_workers(links, WORKERS)
+    }
+
+    /// Like `start`, checking at most `most` links at the same time.
+    pub fn with_workers(links: Vec<(Id, String)>, most: usize) -> Self {
         let total = links.len();
         let queue = Arc::new(Mutex::new(VecDeque::from(links)));
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let running = Arc::new(AtomicUsize::new(0));
 
-        let workers = WORKERS.min(total.max(1));
+        let workers = most.min(total.max(1));
         running.store(workers, Ordering::SeqCst);
         // Checked once: if the computer can't look up well-known websites, it is probably
         // offline, and "website not found" must not be reported as broken.
@@ -152,7 +157,7 @@ fn make_agent() -> ureq::Agent {
 }
 
 /// Whether well-known names can be looked up, i.e. the computer is probably online.
-fn looks_online() -> bool {
+pub fn looks_online() -> bool {
     ["www.google.com:443", "one.one.one.one:443", "www.microsoft.com:443"]
         .iter()
         .any(|host| host.to_socket_addrs().is_ok_and(|mut a| a.next().is_some()))

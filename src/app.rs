@@ -10,6 +10,7 @@ use eframe::egui::{
 };
 
 use crate::db::{self, Bookmark, BookmarkInput, Db, Id, Library, LinkStatus, ReadState, TrashReceipt};
+use crate::search::days_ago;
 use crate::theme;
 use crate::widgets::{self, Icon, NavItem};
 
@@ -18,6 +19,9 @@ mod browser_ui;
 mod icons;
 mod import_ui;
 mod links_ui;
+mod offline_ui;
+mod rescue_ui;
+mod settings_ui;
 mod trash_ui;
 mod update_ui;
 use import_ui::ImportState;
@@ -46,6 +50,8 @@ enum ProblemFilter {
     Uncertain,
     Works,
     NotChecked,
+    /// Found broken by the last weekly check.
+    New,
 }
 
 impl ProblemFilter {
@@ -57,7 +63,46 @@ impl ProblemFilter {
             ProblemFilter::Uncertain => "Uncertain",
             ProblemFilter::Works => "Works",
             ProblemFilter::NotChecked => "Not checked yet",
+            ProblemFilter::New => "Newly broken",
         }
+    }
+}
+
+/// When the links in the reading list were added.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Age {
+    Any,
+    Week,
+    Month,
+    OverMonth,
+    OverHalfYear,
+    OverYear,
+}
+
+impl Age {
+    const ALL: [Age; 6] = [Age::Any, Age::Week, Age::Month, Age::OverMonth, Age::OverHalfYear, Age::OverYear];
+
+    fn label(self) -> &'static str {
+        match self {
+            Age::Any => "Added any time",
+            Age::Week => "Last 7 days",
+            Age::Month => "Last 30 days",
+            Age::OverMonth => "Over a month ago",
+            Age::OverHalfYear => "Over 6 months ago",
+            Age::OverYear => "Over a year ago",
+        }
+    }
+    /// From when to when, in seconds like `added_at`.
+    fn range(self) -> crate::search::Range {
+        let (from, to) = match self {
+            Age::Any => (i64::MIN, i64::MAX),
+            Age::Week => (days_ago(6), i64::MAX),
+            Age::Month => (days_ago(29), i64::MAX),
+            Age::OverMonth => (i64::MIN, days_ago(30)),
+            Age::OverHalfYear => (i64::MIN, days_ago(180)),
+            Age::OverYear => (i64::MIN, days_ago(365)),
+        };
+        crate::search::Range { from, to }
     }
 }
 
@@ -103,13 +148,7 @@ impl RecentPeriod {
     }
     /// Start of the period (local midnight), in seconds like `added_at`.
     fn since(self) -> i64 {
-        let today = chrono::Local::now().date_naive();
-        let first = today - chrono::Days::new(self.days() as u64 - 1);
-        first
-            .and_hms_opt(0, 0, 0)
-            .and_then(|t| t.and_local_timezone(chrono::Local).earliest())
-            .map(|t| t.timestamp())
-            .unwrap_or(0)
+        days_ago(self.days() - 1)
     }
 }
 
@@ -175,6 +214,8 @@ struct BookmarkForm {
     original_read_state: ReadState,
     tag_ids: Vec<Id>,
     new_tag: String,
+    /// Suggested tags, and the address and title they were worked out for.
+    suggested: (String, Vec<Id>),
     error: Option<String>,
     focus_first: bool,
 }
@@ -216,6 +257,8 @@ enum Dialog {
     Backups(Box<backup_ui::BackupsState>),
     Browser(Box<browser_ui::BrowserState>),
     Updates,
+    Settings,
+    Rescue(Box<rescue_ui::RescueState>),
 }
 
 #[derive(Clone, Copy)]
@@ -265,6 +308,7 @@ enum Action {
         shift: bool,
     },
     SelectAll,
+    ClearSelection,
     Step(Step, bool),
     OpenMany(Vec<Id>),
     TrashMany(Vec<Id>),
@@ -291,7 +335,7 @@ enum Action {
     AskDeleteTag(Id),
     ToggleExpanded(Id),
     OpenImport,
-    CycleTheme,
+    OpenSettings,
     OpenBackups,
     OpenBrowser,
     OpenUpdates,
@@ -305,6 +349,15 @@ enum Action {
     UseNewAddress(Vec<Id>),
     MarkLinksOk(Vec<Id>),
     OpenArchive(Id),
+    /// Look for copies of these pages in the Wayback Machine.
+    FindCopies(Vec<Id>),
+    /// Back to the address a bookmark had before it was switched to an archived copy.
+    UseOriginal(Vec<Id>),
+    ShowNewlyBroken,
+    DismissNewlyBroken,
+    OpenOffline(Id),
+    SaveOffline(Vec<Id>),
+    DeleteOffline(Id),
 }
 
 struct Toast {
@@ -325,8 +378,9 @@ struct ListKey {
     sort: Sort,
     show_read: bool,
     problem_filter: ProblemFilter,
-    /// Start of the "Recently added" period (it moves at midnight).
+    /// Start of the "Recently added" period and of the reading list's (they move at midnight).
     since: i64,
+    age: crate::search::Range,
 }
 
 const ROW_HEIGHT: f32 = 56.0;
@@ -389,6 +443,29 @@ pub struct BookmarkApp {
     check_saved_at: f64,
     problem_filter: ProblemFilter,
     recent: RecentPeriod,
+    /// Which part of the reading list to show, by when the links were added.
+    age: Age,
+    /// Weekly check: the setting, whether it is running now, and when to look again if it is due.
+    auto_check: bool,
+    checking_weekly: bool,
+    next_auto_check: f64,
+    online_probe: Option<std::sync::mpsc::Receiver<bool>>,
+    /// Links the last weekly check found newly broken, and whether the user has seen that.
+    new_broken: Vec<Id>,
+    new_broken_seen: bool,
+    /// Offline copies, and the background work of saving them.
+    offline: HashMap<Id, crate::db::OfflineCopy>,
+    offline_on: bool,
+    offline_requested: HashSet<Id>,
+    offline_revision: Option<u64>,
+    saver: Option<crate::offline::Saver>,
+    /// Glass effects: the setting; whether the window was opened see-through; whether the
+    /// Windows backdrop is showing; and the (glass, dark) it was last set up for.
+    glass: bool,
+    see_through: bool,
+    backdrop: bool,
+    applied_backdrop: Option<(bool, bool)>,
+    frames: u32,
     theme_choice: theme::ThemeChoice,
     /// Website icons (inside a RefCell: rows are drawn through `&self`).
     icons: RefCell<icons::IconCache>,
@@ -407,10 +484,17 @@ pub struct BookmarkApp {
 }
 
 impl BookmarkApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, db: Db) -> Self {
+    /// `see_through`: the window was opened for the glass backdrop.
+    pub fn new(cc: &eframe::CreationContext<'_>, db: Db, see_through: bool) -> Self {
         // Once a day, keep a copy of everything.
         let backup_error = crate::backups::daily(&db).err();
         let mut app = Self::with_db(&cc.egui_ctx, db);
+        app.see_through = see_through;
+        app.tidy_offline();
+        if app.db.setting("glass_notice").as_deref() == Some("yes") {
+            let _ = app.db.set_setting("glass_notice", "no");
+            app.notify_error("Glass effects were turned off: the app didn\u{2019}t open properly with them last time");
+        }
         browser_ui::watch_database(cc.egui_ctx.clone(), app.db.path().to_path_buf());
         // Keep the extension's files and the helper up to date with this version.
         std::thread::spawn(crate::browsers::refresh_if_connected);
@@ -432,6 +516,9 @@ impl BookmarkApp {
         let lib = db.load().unwrap_or_default();
         let expanded = lib.folders.iter().map(|f| f.id).collect();
         let updates = update_ui::Updates::new(&db);
+        let on = |key: &str| db.setting(key).as_deref() != Some("off");
+        let (auto_check, offline_on, glass) = (on("auto_check"), on("offline"), on(crate::glass::SETTING));
+        let offline = db.offline_copies().unwrap_or_default();
         let mut app = Self {
             db,
             lib,
@@ -457,6 +544,23 @@ impl BookmarkApp {
             check_saved_at: 0.0,
             problem_filter: ProblemFilter::All,
             recent,
+            age: Age::Any,
+            auto_check,
+            checking_weekly: false,
+            next_auto_check: 0.0,
+            online_probe: None,
+            new_broken: Vec::new(),
+            new_broken_seen: true,
+            offline,
+            offline_on,
+            offline_requested: HashSet::new(),
+            offline_revision: None,
+            saver: None,
+            glass,
+            see_through: false,
+            backdrop: false,
+            applied_backdrop: None,
+            frames: 0,
             theme_choice,
             applied_dark: None,
             icons,
@@ -469,6 +573,7 @@ impl BookmarkApp {
             leave_search: false,
         };
         app.count_for_sidebar();
+        app.load_new_broken();
         app.db_version = app.db.data_version();
         app.browser_seen = app.db.setting(crate::bridge::LAST_SAVED_SETTING);
         app
@@ -558,6 +663,7 @@ impl BookmarkApp {
             show_read: self.show_read,
             problem_filter: self.problem_filter,
             since: self.recent.since(),
+            age: self.age.range(),
         };
         let mut cache = self.list_cache.borrow_mut();
         if let Some((k, data)) = cache.as_ref()
@@ -623,6 +729,7 @@ impl BookmarkApp {
                     .filter(|b| {
                         b.read_state == ReadState::Unread || (self.show_read && b.read_state == ReadState::Read)
                     })
+                    .filter(|b| self.age.range().contains(b.added_at))
                     .collect(),
                 View::Folder(id) => {
                     let ids: HashSet<Id> = self.lib.descendants(id).into_iter().collect();
@@ -643,6 +750,9 @@ impl BookmarkApp {
                             ProblemFilter::Uncertain => b.link_status == LinkStatus::Uncertain,
                             ProblemFilter::Works => b.link_status == LinkStatus::Ok,
                             ProblemFilter::NotChecked => b.link_status == LinkStatus::Unchecked,
+                            ProblemFilter::New => {
+                                b.link_status == LinkStatus::Broken && self.new_broken.contains(&b.id)
+                            }
                         })
                         .collect();
                     // Most serious first.
@@ -870,8 +980,8 @@ impl BookmarkApp {
         let r = widgets::nav_item(
             ui,
             NavItem {
-                icon: Icon::Theme,
-                label: self.theme_choice.label(),
+                icon: Icon::Settings,
+                label: "Settings…",
                 count: None,
                 selected: false,
                 indent: -18.0,
@@ -880,8 +990,8 @@ impl BookmarkApp {
                 drop_ok: false,
             },
         );
-        if r.row.on_hover_text("Click to switch: same as Windows → light → dark").clicked() {
-            actions.push(Action::CycleTheme);
+        if r.row.on_hover_text("Theme, glass effects, weekly link check, offline copies…").clicked() {
+            actions.push(Action::OpenSettings);
         }
         if self.version_line(ui) {
             actions.push(Action::OpenUpdates);
@@ -1026,8 +1136,10 @@ impl BookmarkApp {
             });
         });
         ui.add_space(14.0);
-        if self.checker.is_some() {
+        if self.checker.is_some() && (!self.checking_weekly || self.view == View::Links) {
             self.check_progress(ui, actions);
+            ui.add_space(10.0);
+        } else if self.newly_broken_banner(ui, actions) {
             ui.add_space(10.0);
         } else {
             ui.add_space(6.0);
@@ -1068,6 +1180,16 @@ impl BookmarkApp {
                 {
                     sub = format!("{sub}  ·  drag bookmarks up or down to arrange them");
                 }
+                if self.view == View::ReadLater && self.search.trim().is_empty() && count > 0 {
+                    let copies =
+                        data.ids.iter().filter(|id| self.lib.bookmark(**id).is_some_and(|b| self.copy_of(b).is_some()));
+                    let saving = self.saver.as_ref().map_or(0, |s| s.waiting);
+                    match (copies.count(), saving) {
+                        (0, 0) => {}
+                        (n, 0) => sub = format!("{sub}  ·  {n} available offline"),
+                        (n, _) => sub = format!("{sub}  ·  {n} available offline, saving {saving} more…"),
+                    }
+                }
                 if self.selected.len() > 1 && self.view != View::Trash {
                     sub = format!(
                         "{} selected  ·  drag them to a folder, or right-click for options  ·  Esc to clear",
@@ -1098,6 +1220,7 @@ impl BookmarkApp {
                         .show_ui(ui, |ui| {
                             for f in [
                                 ProblemFilter::All,
+                                ProblemFilter::New,
                                 ProblemFilter::Broken,
                                 ProblemFilter::Moved,
                                 ProblemFilter::Uncertain,
@@ -1114,7 +1237,25 @@ impl BookmarkApp {
                         .filter(|b| b.link_status == LinkStatus::Moved && b.final_url.is_some())
                         .map(|b| b.id)
                         .collect();
-                    if !moved.is_empty() {
+                    let broken: Vec<Id> = match self.problem_filter {
+                        ProblemFilter::All | ProblemFilter::Broken | ProblemFilter::New => data
+                            .ids
+                            .iter()
+                            .copied()
+                            .filter(|id| self.lib.bookmark(*id).is_some_and(|b| b.link_status == LinkStatus::Broken))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    if !broken.is_empty() {
+                        ui.add_space(4.0);
+                        if widgets::ghost_button(ui, &format!("Rescue broken ({})", broken.len()))
+                            .on_hover_text("Look for copies of these pages in the Wayback Machine")
+                            .clicked()
+                        {
+                            actions.push(Action::FindCopies(broken));
+                        }
+                    }
+                    if !moved.is_empty() && matches!(self.problem_filter, ProblemFilter::All | ProblemFilter::Moved) {
                         ui.add_space(4.0);
                         if widgets::ghost_button(ui, &format!("Use new addresses ({})", moved.len()))
                             .on_hover_text("Replace each moved link with the address it now leads to")
@@ -1124,7 +1265,7 @@ impl BookmarkApp {
                         }
                     }
                 }
-                if self.view != View::Trash && self.checker.is_none() && count > 0 {
+                if self.view != View::Trash && self.can_check() && count > 0 {
                     ui.add_space(4.0);
                     let targets = if self.selected.len() > 1 { self.selected_in_order() } else { self.visible_ids() };
                     let label = if targets.len() == 1 {
@@ -1168,6 +1309,17 @@ impl BookmarkApp {
                 }
                 if self.view == View::ReadLater && self.search.trim().is_empty() {
                     ui.add_space(8.0);
+                    egui::ComboBox::from_id_salt("age").selected_text(self.age.label()).width(150.0).show_ui(
+                        ui,
+                        |ui| {
+                            for a in Age::ALL {
+                                if ui.selectable_value(&mut self.age, a, a.label()).changed() {
+                                    self.scroll_top = true;
+                                }
+                            }
+                        },
+                    );
+                    ui.add_space(8.0);
                     widgets::checkbox(ui, &mut self.show_read, "Show read");
                 }
             });
@@ -1190,7 +1342,8 @@ impl BookmarkApp {
             area = area.vertical_scroll_offset(0.0);
         }
         area.show_viewport(ui, |ui, viewport| {
-            ui.set_height(data.height + 16.0);
+            // Room at the end, so the selection bar doesn't cover the last rows.
+            ui.set_height(data.height + if self.shows_selection_bar() { 76.0 } else { 16.0 });
             let origin = ui.max_rect().min;
             let width = ui.available_width();
             let row =
@@ -1234,6 +1387,9 @@ impl BookmarkApp {
                 )
             } else {
                 match self.view {
+                    View::ReadLater if self.age != Age::Any => {
+                        ("Nothing from that time", "Choose \u{201C}Added any time\u{201D} above to see the whole list.")
+                    }
                     View::ReadLater => (
                         "Your reading list is empty",
                         "Right-click a bookmark and choose \u{201C}Add to reading list\u{201D}.",
@@ -1250,6 +1406,9 @@ impl BookmarkApp {
                     View::Links if self.problem_filter == ProblemFilter::NotChecked => {
                         ("Every link has been checked", "New bookmarks will show up here until their next check.")
                     }
+                    View::Links if self.problem_filter == ProblemFilter::New => {
+                        ("Nothing newly broken", "Links the weekly check finds broken for the first time show up here.")
+                    }
                     View::Links if self.checker.is_some() => {
                         ("No problems found so far", "The check is still running.")
                     }
@@ -1263,7 +1422,7 @@ impl BookmarkApp {
             ui.label(RichText::new(title).font(theme::semibold(16.0)).color(theme::p().text));
             ui.add_space(4.0);
             ui.label(RichText::new(hint).size(13.0).color(theme::p().text_2));
-            if self.view == View::Links && self.checker.is_none() && !self.lib.bookmarks.is_empty() {
+            if self.view == View::Links && self.can_check() && !self.lib.bookmarks.is_empty() {
                 ui.add_space(14.0);
                 if widgets::ghost_button(ui, &format!("Check all {} links", self.lib.bookmarks.len())).clicked() {
                     actions.push(Action::CheckLinks(self.lib.bookmarks.iter().map(|b| b.id).collect()));
@@ -1352,7 +1511,7 @@ impl BookmarkApp {
         }
 
         // Letter tile
-        let domain = db::domain_of(&b.url);
+        let domain = b.domain();
         let (tbg, tfg) = theme::domain_colors(&domain);
         let tile = Rect::from_min_size(Pos2::new(rect.left() + 12.0, rect.center().y - 17.0), Vec2::splat(34.0));
         let icon = if self.show_icons { self.icons.borrow_mut().texture(ui.ctx(), &domain) } else { None };
@@ -1402,6 +1561,9 @@ impl BookmarkApp {
             LinkStatus::Broken => pills.insert(0, ("Broken".into(), theme::p().danger_bg, theme::p().danger)),
             LinkStatus::Moved => pills.insert(0, ("Moved".into(), theme::p().warning_bg, theme::p().warning)),
             LinkStatus::Uncertain => pills.insert(0, ("Uncertain".into(), theme::p().field_bg, theme::p().text_2)),
+            LinkStatus::Ok if b.original_url.is_some() => {
+                pills.insert(0, ("Archived copy".into(), theme::p().success_bg, theme::p().success))
+            }
             LinkStatus::Ok => pills.insert(0, ("\u{2713} Works".into(), theme::p().success_bg, theme::p().success)),
             LinkStatus::Unchecked => {}
         }
@@ -1440,6 +1602,9 @@ impl BookmarkApp {
         if show_folder && let Some(f) = b.folder_id {
             second = format!("{second}   ·   {}", self.lib.folder_path(f));
         }
+        if self.copy_of(b).is_some() {
+            second = format!("{second}   ·   available offline");
+        }
         if !b.notes.trim().is_empty() {
             second = format!("{second}   ·   {}", b.notes.lines().next().unwrap_or(""));
         }
@@ -1457,6 +1622,21 @@ impl BookmarkApp {
                 tip += &format!("\n{detail}");
                 if let Some(t) = b.last_checked.and_then(|t| chrono::DateTime::from_timestamp(t, 0)) {
                     tip += &format!("  \u{00B7}  checked {}", t.with_timezone(&chrono::Local).format("%b %-d, %H:%M"));
+                }
+            }
+            if let Some(original) = &b.original_url {
+                tip += &format!("\nOriginal address: {original}");
+            }
+            if let Some(c) = self.offline.get(&b.id).filter(|_| b.read_state != ReadState::None) {
+                match &c.error {
+                    Some(e) => tip += &format!("\nNo offline copy: {e}"),
+                    None if self.copy_of(b).is_some() => {
+                        if let Some(t) = chrono::DateTime::from_timestamp(c.saved_at, 0) {
+                            let day = t.with_timezone(&chrono::Local).format("%b %-d, %Y");
+                            tip += &format!("\nOffline copy from {day}");
+                        }
+                    }
+                    None => {}
                 }
             }
             resp.on_hover_text_at_pointer(tip)
@@ -1584,8 +1764,11 @@ impl BookmarkApp {
         if ui.button(format!("Put {n} in a new folder…")).clicked() {
             actions.push(Action::AskMerge { target: ids[0], dragged: ids[1..].to_vec() });
         }
+        if ui.button(format!("Save {n} offline copies")).clicked() {
+            actions.push(Action::SaveOffline(ids.to_vec()));
+        }
         ui.separator();
-        if self.checker.is_none() && ui.button(format!("Check {n} links")).clicked() {
+        if self.can_check() && ui.button(format!("Check {n} links")).clicked() {
             actions.push(Action::CheckLinks(ids.to_vec()));
         }
         let moved: Vec<Id> = ids
@@ -1601,6 +1784,14 @@ impl BookmarkApp {
             .copied()
             .filter(|id| self.lib.bookmark(*id).is_some_and(|b| b.link_status.is_problem()))
             .collect();
+        let broken: Vec<Id> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.lib.bookmark(*id).is_some_and(|b| b.link_status == LinkStatus::Broken))
+            .collect();
+        if !broken.is_empty() && ui.button(format!("Rescue {} broken links…", broken.len())).clicked() {
+            actions.push(Action::FindCopies(broken));
+        }
         if !problems.is_empty() && ui.button(format!("Mark {} links as working", problems.len())).clicked() {
             actions.push(Action::MarkLinksOk(problems));
         }
@@ -1614,6 +1805,10 @@ impl BookmarkApp {
         ui.set_min_width(200.0);
         if ui.button("Open in browser").clicked() {
             actions.push(Action::Open(b.id));
+        }
+        let copy = self.copy_of(b).is_some();
+        if copy && ui.button("Open offline copy").clicked() {
+            actions.push(Action::OpenOffline(b.id));
         }
         if ui.button("Edit…").clicked() {
             actions.push(Action::EditBookmark(b.id));
@@ -1647,7 +1842,15 @@ impl BookmarkApp {
         }
         ui.menu_button("Move to", |ui| self.move_to_menu(ui, &[b.id], Some(b.folder_id), actions));
         ui.separator();
-        if self.checker.is_none() && ui.button("Check link").clicked() {
+        if ui.button(if copy { "Update offline copy" } else { "Save offline copy" }).clicked() {
+            actions.push(Action::SaveOffline(vec![b.id]));
+        }
+        // On the reading list it would only be saved again.
+        if copy && b.read_state != ReadState::Unread && ui.button("Delete offline copy").clicked() {
+            actions.push(Action::DeleteOffline(b.id));
+        }
+        ui.separator();
+        if self.can_check() && ui.button("Check link").clicked() {
             actions.push(Action::CheckLinks(vec![b.id]));
         }
         if b.link_status == LinkStatus::Moved
@@ -1656,10 +1859,18 @@ impl BookmarkApp {
         {
             actions.push(Action::UseNewAddress(vec![b.id]));
         }
-        if matches!(b.link_status, LinkStatus::Broken | LinkStatus::Uncertain)
-            && ui.button("Open in the Wayback Machine").on_hover_text("See an archived copy of the page").clicked()
+        if matches!(b.link_status, LinkStatus::Broken | LinkStatus::Uncertain) {
+            if ui.button("Rescue from the Wayback Machine…").on_hover_text("Look for a copy of the page").clicked() {
+                actions.push(Action::FindCopies(vec![b.id]));
+            }
+            if ui.button("All copies in the Wayback Machine").on_hover_text("Opens in the browser").clicked() {
+                actions.push(Action::OpenArchive(b.id));
+            }
+        }
+        if let Some(original) = &b.original_url
+            && ui.button("Go back to the original address").on_hover_text(original).clicked()
         {
-            actions.push(Action::OpenArchive(b.id));
+            actions.push(Action::UseOriginal(vec![b.id]));
         }
         if b.link_status.is_problem() && ui.button("Mark link as working").clicked() {
             actions.push(Action::MarkLinksOk(vec![b.id]));
@@ -1713,6 +1924,7 @@ impl BookmarkApp {
                     self.anchor = Some(id);
                 }
             }
+            Action::ClearSelection => self.selected.clear(),
             Action::SelectAll => {
                 self.selected = self.visible_ids();
             }
@@ -1808,6 +2020,7 @@ impl BookmarkApp {
                     original_read_state: ReadState::None,
                     tag_ids,
                     new_tag: String::new(),
+                    suggested: Default::default(),
                     error: None,
                     focus_first: true,
                 }));
@@ -1824,6 +2037,7 @@ impl BookmarkApp {
                         original_read_state: b.read_state,
                         tag_ids: b.tag_ids.clone(),
                         new_tag: String::new(),
+                        suggested: Default::default(),
                         error: None,
                         focus_first: true,
                     }));
@@ -1931,6 +2145,36 @@ impl BookmarkApp {
                     });
                 }
             }
+            Action::FindCopies(ids) => match rescue_ui::RescueState::start(self, &ids) {
+                Some(st) => self.dialog = Some(Dialog::Rescue(Box::new(st))),
+                None => self.notify("Already an archived copy"),
+            },
+            Action::UseOriginal(ids) => {
+                let r = self.db.use_original(&ids);
+                if self.write(r).is_some() {
+                    self.notify("Back to the original address");
+                }
+            }
+            Action::ShowNewlyBroken => {
+                self.new_broken_seen = true;
+                self.save_new_broken();
+                self.problem_filter = ProblemFilter::New;
+                self.apply(ctx, Action::Show(View::Links));
+            }
+            Action::DismissNewlyBroken => {
+                self.new_broken_seen = true;
+                self.save_new_broken();
+            }
+            Action::OpenOffline(id) => self.open_offline_copy(id),
+            Action::SaveOffline(ids) => {
+                self.save_offline_copies(&ids, true);
+                self.notify(if ids.len() == 1 {
+                    "Saving an offline copy…".to_string()
+                } else {
+                    format!("Saving {} offline copies…", ids.len())
+                });
+            }
+            Action::DeleteOffline(id) => self.delete_offline_copy(id),
             Action::OpenArchive(id) => {
                 if let Some(b) = self.lib.bookmark(id) {
                     let url = format!("https://web.archive.org/web/{}", b.url);
@@ -2095,12 +2339,7 @@ impl BookmarkApp {
             Action::OpenBackups => {
                 self.dialog = Some(Dialog::Backups(Box::new(backup_ui::BackupsState::open(self))));
             }
-            Action::CycleTheme => {
-                self.theme_choice = self.theme_choice.next();
-                if let Err(e) = self.db.set_setting("theme", self.theme_choice.key()) {
-                    self.notify_error(format!("Could not save the setting: {e}"));
-                }
-            }
+            Action::OpenSettings => self.dialog = Some(Dialog::Settings),
             Action::OpenImport => {
                 self.dialog = Some(Dialog::Import(Box::new(ImportState::open())));
             }
@@ -2129,6 +2368,8 @@ impl BookmarkApp {
             Dialog::Backups(_) => "backups",
             Dialog::Browser(_) => "browser",
             Dialog::Updates => "updates",
+            Dialog::Settings => "settings",
+            Dialog::Rescue(_) => "rescue",
         };
         let resp = egui::Modal::new(egui::Id::unique(("dialog", kind)))
             .frame(frame)
@@ -2148,6 +2389,8 @@ impl BookmarkApp {
                 Dialog::Backups(st) => self.backups_dialog(ui, st),
                 Dialog::Browser(st) => self.browser_dialog(ui, st),
                 Dialog::Updates => self.updates_dialog(ui),
+                Dialog::Settings => self.settings_dialog(ui),
+                Dialog::Rescue(st) => self.rescue_dialog(ui, st),
                 Dialog::Merge { target, dragged, name, error, focus_first } => {
                     self.merge_dialog(ui, *target, dragged, name, error, focus_first)
                 }
@@ -2238,6 +2481,27 @@ impl BookmarkApp {
                 new_tag_submitted = true;
             }
         });
+        // Tags used on the same website or named in the title.
+        let about = format!("{}\n{}", f.url.trim(), f.title.trim());
+        if f.suggested.0 != about {
+            f.suggested = (about, crate::suggest::tags(&self.lib, &db::normalize_url(&f.url), &f.title));
+        }
+        let suggested: Vec<&db::Tag> =
+            f.suggested.1.iter().filter(|t| !f.tag_ids.contains(t)).filter_map(|t| self.lib.tag(*t)).collect();
+        if !suggested.is_empty() {
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 6.0);
+                ui.spacing_mut().interact_size.y = 22.0;
+                ui.label(RichText::new("Suggested").size(12.5).color(theme::p().text_3));
+                for tag in suggested {
+                    let (bg, fg) = theme::tag_colors(tag.color);
+                    if widgets::pill(ui, &format!("+ {}", tag.name), bg, fg, false).clicked() {
+                        f.tag_ids.push(tag.id);
+                    }
+                }
+            });
+        }
         if new_tag_submitted {
             let name = f.new_tag.trim().to_string();
             if !name.is_empty() {
@@ -2540,9 +2804,7 @@ impl BookmarkApp {
             .fixed_pos(pos + Vec2::new(16.0, 10.0))
             .interactable(false)
             .show(ctx, |ui| {
-                Frame::new()
-                    .fill(theme::p().inverse_bg)
-                    .corner_radius(CornerRadius::same(7))
+                settings_ui::floating_frame(theme::p().inverse_bg, self.glass, 7)
                     .inner_margin(Margin::symmetric(10, 5))
                     .show(ui, |ui| {
                         ui.add(
@@ -2649,6 +2911,8 @@ impl BookmarkApp {
     /// Draws the message at the bottom of the window. Returns an Undo request if clicked.
     fn toast(&mut self, ctx: &egui::Context) -> Option<Action> {
         let now = ctx.input(|i| i.time);
+        let bottom = if self.shows_selection_bar() { -84.0 } else { -24.0 };
+        let glass = self.glass;
         let t = self.toast.as_mut()?;
         if t.started == 0.0 {
             t.started = now;
@@ -2671,37 +2935,35 @@ impl BookmarkApp {
         };
         let message = t.message.clone();
         let has_undo = t.undo.is_some();
+
         let mut undo_clicked = false;
         let area = egui::Area::new(egui::Id::unique("toast"))
-            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -24.0))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, bottom))
             .interactable(has_undo)
             .show(ctx, |ui| {
-                Frame::new().fill(bg).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(16, 8)).show(
-                    ui,
-                    |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(message).size(13.5).color(fg))
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            );
-                            if has_undo {
-                                ui.add_space(10.0);
-                                let undo = ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Undo")
-                                                .font(theme::semibold(13.5))
-                                                .color(theme::p().inverse_link),
-                                        )
-                                        .frame(false),
+                settings_ui::floating_frame(bg, glass, 8).inner_margin(Margin::symmetric(16, 8)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(message).size(13.5).color(fg))
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                        if has_undo {
+                            ui.add_space(10.0);
+                            let undo = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Undo")
+                                            .font(theme::semibold(13.5))
+                                            .color(theme::p().inverse_link),
                                     )
-                                    .on_hover_text("Ctrl+Z")
-                                    .on_hover_cursor(CursorIcon::PointingHand);
-                                undo_clicked = undo.clicked();
-                            }
-                        });
-                    },
-                );
+                                    .frame(false),
+                                )
+                                .on_hover_text("Ctrl+Z")
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            undo_clicked = undo.clicked();
+                        }
+                    });
+                });
             });
         // Keep the message up while the mouse is over it.
         if area.response.contains_pointer() {
@@ -2769,8 +3031,14 @@ impl BookmarkApp {
 }
 
 impl eframe::App for BookmarkApp {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.draw(ui);
+        self.update_backdrop(frame);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Nothing behind the sidebar when the Windows backdrop has to show through it.
+        if self.backdrop { [0.0; 4] } else { theme::p().app_bg.to_normalized_gamma_f32() }
     }
 }
 
@@ -2784,7 +3052,7 @@ impl BookmarkApp {
             theme::ThemeChoice::Dark => true,
         };
         if self.applied_dark != Some(dark) {
-            theme::apply_style(&ctx, dark);
+            theme::apply_style(&ctx, dark, self.glass);
             self.applied_dark = Some(dark);
         }
         if std::mem::take(&mut self.leave_search)
@@ -2798,13 +3066,19 @@ impl BookmarkApp {
         self.poll_icons(&ctx);
         self.check_outside_changes();
         self.poll_updates();
+        self.poll_weekly_check(&ctx);
+        self.poll_offline(&ctx);
 
+        // Enough colour of its own to stay readable over any desktop.
+        let see = if dark { 0.55 } else { 0.65 };
+        let sidebar_fill =
+            if self.backdrop { theme::p().sidebar_bg.gamma_multiply(see) } else { theme::p().sidebar_bg };
         egui::Panel::left("sidebar")
             .exact_size(250.0)
             .resizable(false)
             .frame(
                 Frame::new()
-                    .fill(theme::p().sidebar_bg)
+                    .fill(sidebar_fill)
                     .inner_margin(Margin { left: 10, right: 10, top: 18, bottom: 8 })
                     .stroke(Stroke::new(1.0, theme::p().border)),
             )
@@ -2819,6 +3093,7 @@ impl BookmarkApp {
             }))
             .show(ui, |ui| self.main_area(ui, &mut actions));
 
+        self.selection_bar(&ctx, &mut actions);
         self.drag_badge(&ctx);
 
         for a in actions {

@@ -149,6 +149,7 @@ pub enum Icon {
     Export,
     Browser,
     Calendar,
+    Settings,
 }
 
 pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
@@ -231,6 +232,13 @@ pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
                 })
                 .collect();
             p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        Icon::Settings => {
+            // Three sliders.
+            for (y, x) in [(-4.5, 2.5), (0.0, -2.5), (4.5, 3.5)] {
+                p.line_segment([pt(-7.0, y), pt(7.0, y)], st);
+                p.circle_filled(pt(x, y), 2.3, color);
+            }
         }
         Icon::Calendar => {
             p.rect_stroke(

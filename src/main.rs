@@ -2,7 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
-use mobe_bookmarks::{APP_NAME, ICON_PNG, app, database_path, db};
+use mobe_bookmarks::{APP_NAME, ICON_PNG, app, database_path, db, glass};
 
 fn open_database() -> Result<db::Db, String> {
     let path = database_path().map_err(|e| format!("Could not create the data folder: {e}"))?;
@@ -20,21 +20,22 @@ fn main() -> eframe::Result {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let icon = eframe::icon_data::from_png_bytes(ICON_PNG).unwrap_or_default();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_icon(icon)
-            .with_title(APP_NAME)
-            .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([780.0, 480.0]),
-        ..Default::default()
-    };
-
     match open_database() {
         Ok(database) => {
-            eframe::run_native(APP_NAME, options, Box::new(move |cc| Ok(Box::new(app::BookmarkApp::new(cc, database)))))
+            let path = database.path().to_path_buf();
+            let glass = glass::start(&database);
+            let result = run(database, glass);
+            match result {
+                // It may only be the see-through window that this computer can't do.
+                Err(_) if glass => {
+                    let (database, _) = db::Db::open(&path).map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
+                    glass::failed(&database);
+                    run(database, false)
+                }
+                r => r,
+            }
         }
-        Err(message) => eframe::run_ui_native(APP_NAME, options, move |ui, _frame| {
+        Err(message) => eframe::run_ui_native(APP_NAME, options(), move |ui, _frame| {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.heading("MoBe Bookmarks could not start");
                 ui.add_space(8.0);
@@ -42,4 +43,27 @@ fn main() -> eframe::Result {
             });
         }),
     }
+}
+
+fn options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_icon(eframe::icon_data::from_png_bytes(ICON_PNG).unwrap_or_default())
+            .with_title(APP_NAME)
+            .with_inner_size([1120.0, 720.0])
+            .with_min_inner_size([780.0, 480.0]),
+        ..Default::default()
+    }
+}
+
+fn run(database: db::Db, see_through: bool) -> eframe::Result {
+    let mut options = options();
+    if see_through {
+        glass::see_through(&mut options);
+    }
+    eframe::run_native(
+        APP_NAME,
+        options,
+        Box::new(move |cc| Ok(Box::new(app::BookmarkApp::new(cc, database, see_through)))),
+    )
 }

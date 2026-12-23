@@ -1,6 +1,6 @@
 [package]
 name = "mobe-bookmarks"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A bookmark manager with folders, tags and a reading list, written in Rust with egui."
@@ -20,6 +20,11 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 url = "2.5.9"
 webbrowser = "1.2.8"
 image = { version = "0.25.10", default-features = false, features = ["png", "ico", "jpeg", "gif", "bmp", "webp"] }
+# Offline copies: finds the article in a page, reads old encodings, embeds pictures.
+dom_smoothie = "0.20.0"
+encoding_rs = "0.8.44"
+base64 = "0.23.1"
+dom_query = "0.30"
 
 [build-dependencies]
 winresource = "0.1.34"
@@ -33,3 +38,8 @@ path = "src/host/main.rs"
 opt-level = 3
 lto = "thin"
 strip = true
+
+# Glass effects (the Mica backdrop of Windows 11).
+[target."cfg(windows)".dependencies]
+window-vibrancy = "0.9.0"
+windows-version = "0.101.0"

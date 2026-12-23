@@ -100,7 +100,13 @@ fn url_field(request: &Value) -> Result<String, String> {
 /// The saved bookmark with this address (ignoring small differences such as a trailing slash).
 fn find(lib: &Library, url: &str) -> Option<Id> {
     let key = db::url_key(url);
-    lib.bookmarks.iter().find(|b| db::url_key(&b.url) == key).map(|b| b.id)
+    let same = |u: &str| db::url_key(u) == key;
+    // A page switched to its archived copy still counts as saved.
+    lib.bookmarks
+        .iter()
+        .find(|b| same(&b.url))
+        .or_else(|| lib.bookmarks.iter().find(|b| b.original_url.as_deref().is_some_and(same)))
+        .map(|b| b.id)
 }
 
 fn folder_name(lib: &Library, folder: Option<Id>) -> String {
@@ -159,6 +165,11 @@ fn info(db: &Db, request: &Value) -> Answer {
             "added_at": b.added_at,
         })
     });
+    let suggested: Vec<String> = crate::suggest::tags(&lib, url, str_field(request, "title"))
+        .into_iter()
+        .filter_map(|id| lib.tag(id))
+        .map(|t| t.name.clone())
+        .collect();
     // The last folder used, if it still exists.
     let last_folder: Option<Id> =
         db.setting(LAST_FOLDER_SETTING).and_then(|s| s.parse().ok()).filter(|id| lib.folder(*id).is_some());
@@ -169,6 +180,7 @@ fn info(db: &Db, request: &Value) -> Answer {
         "tag_styles": { "light": style(&theme::LIGHT), "dark": style(&theme::DARK) },
         "last_folder": last_folder,
         "bookmark": bookmark,
+        "suggested": suggested,
     }))
 }
 

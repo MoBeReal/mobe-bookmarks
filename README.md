@@ -14,6 +14,32 @@ signed); choose **More info → Run anyway**.
 
 To build it yourself instead, see [Build and run](#build-and-run).
 
+## Version 0.11: links that look after themselves
+
+- **Weekly link check.** Once a week, while the app is open, links are checked quietly in the
+  background. You only hear about links that worked before and are broken now: a bar above the list
+  offers to show them. A website that is only down for the moment isn't reported, and links you
+  marked as working are left alone.
+- **Rescue dead links.** Right-click a broken link and choose *Rescue from the Wayback Machine…*, or
+  use **Rescue broken** in *Link check* for all of them. The app looks for the Internet Archive's
+  copy closest to the day you saved each bookmark, and switches to it if you like it. The original
+  address is remembered: right-click to go back to it.
+- **Offline copies.** The text and pictures of each page on your reading list are saved, so you can
+  read it without a connection or after the site is gone: right-click, *Open offline copy*. You can
+  also save a copy of any other bookmark. Pages that need a sign-in, or that scripts put together,
+  can't be saved. Copies are plain HTML files in the data folder (`Offline copies`), are not part of
+  the backups, and go away after a bookmark leaves the reading list (unless you saved them by hand).
+- **Tag suggestions**, in the app and in the extension: tags you used for other pages of the same
+  website, and tags named in the title.
+- **Reading list by age.** A menu shows only links added lately, or long ago. In the search box:
+  `added:week`, `added:30d`, `added:2w`, and `added:>6m` for longer ago than that.
+- **Glass effects.** On Windows 11, the desktop shows softly through the sidebar and the title bar.
+  Menus and messages are slightly see-through. If the app can't start this way on a computer, it
+  turns glass off by itself.
+- **A bar for several selected bookmarks**, with reading list, move, tag and Trash.
+- **Settings…** in the sidebar holds the theme, glass effects, website icons, and a switch for
+  each thing the app does in the background.
+
 ## Version 0.10: smarter search, long lists, all tabs at once
 
 - **Search understands more.** Words can be in any order ("rust game" finds "Game development in
@@ -90,7 +116,7 @@ click the extension's reload arrow on the extensions page, or restart the browse
 - **Website icons.** Each site's real icon replaces the letter tile. Icons are fetched in the
   background the first time a site appears, then saved, so the list stays fast and works offline.
   Sites without an icon keep their letter. If a site can't be reached, the app tries again next
-  time. To turn icons off or fetch them again, use **Export, backups & icons…** at the bottom of
+  time. To turn icons off or fetch them again, use **Settings…** at the bottom of
   the sidebar.
 - **Your own order inside a folder.** Choose **Custom order** in the sort menu, then drag a bookmark
   above or below another one (a blue line shows where it will land). Dropping on the middle of a
@@ -250,8 +276,8 @@ can be downloaded from the run's page for 30 days. To publish a release:
 3. Tag the version and push the tag:
 
    ```
-   git tag v0.10.0
-   git push origin v0.10.0
+   git tag v0.11.0
+   git push origin v0.11.0
    ```
 
 GitHub then builds both programs and publishes a release named after the tag, with the zip
@@ -292,6 +318,10 @@ Double-click a bookmark to open it. Right-click bookmarks, folders and tags for 
 - `src/host/main.rs`: the helper program the browser extension talks to
 - `src/bridge.rs`: the helper's requests (look up, save, edit, remove a page)
 - `src/search.rs`: the search box's words and filters
+- `src/suggest.rs`: tag suggestions
+- `src/wayback.rs`, `src/app/rescue_ui.rs`: finding copies of dead pages in the Wayback Machine
+- `src/offline.rs`, `src/app/offline_ui.rs`: offline copies of pages
+- `src/glass.rs`, `src/app/settings_ui.rs`: glass effects, and the Settings dialog
 - `src/updates.rs`, `src/app/update_ui.rs`: checking GitHub for a new version
 - `src/app/ui_tests.rs`: tests that run the real interface without a window
 - `src/browsers.rs`: Connect browsers: installs the extension's files and registers the helper
@@ -315,12 +345,6 @@ Run `cargo test` for the storage and import tests.
 
 ## Ideas for later
 
-- Check links automatically once a week, and only report the ones that newly broke
-- For dead links, offer the copy kept by the Wayback Machine
-- Keep offline copies of reading list pages
-- Suggest tags based on other bookmarks from the same site
-- Glass effects: Windows 11 Mica behind the sidebar, and glass-style floating elements
-- Search inside the reading list by how long ago a link was added
 - A Firefox version of the extension (Firefox needs extensions to be signed by Mozilla)
 
 ## License

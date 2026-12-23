@@ -78,7 +78,7 @@ impl BookmarkApp {
                     continue;
                 }
                 let b = bookmarks[i - folders.len()];
-                let domain = db::domain_of(&b.url);
+                let domain = b.domain();
                 let mut detail = domain.clone();
                 if let Some(folder) = b.folder_id.filter(|f| self.lib.folder_any(*f).is_some()) {
                     detail += &format!("  ·  was in {}", self.lib.folder_path(folder));

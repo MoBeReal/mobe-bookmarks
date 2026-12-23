@@ -219,7 +219,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-pub fn apply_style(ctx: &egui::Context, dark: bool) {
+pub fn apply_style(ctx: &egui::Context, dark: bool, glass: bool) {
     DARK_MODE.store(dark, Ordering::Relaxed);
     let c = p();
     ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
@@ -244,8 +244,15 @@ pub fn apply_style(ctx: &egui::Context, dark: bool) {
         v.dark_mode = dark;
         v.override_text_color = None;
         v.panel_fill = c.app_bg;
-        v.window_fill = c.app_bg;
-        v.window_stroke = Stroke::new(1.0, c.border);
+        // Menus, lists and tooltips (dialogs have their own, solid frame).
+        v.window_fill = if glass { c.app_bg.gamma_multiply(0.94) } else { c.app_bg };
+        v.window_stroke = if glass && !dark {
+            Stroke::new(1.0, Color32::from_black_alpha(26))
+        } else if glass {
+            Stroke::new(1.0, Color32::from_white_alpha(34))
+        } else {
+            Stroke::new(1.0, c.border)
+        };
         v.window_corner_radius = CornerRadius::same(12);
         v.window_shadow = Shadow {
             offset: [0, 8],
@@ -253,7 +260,8 @@ pub fn apply_style(ctx: &egui::Context, dark: bool) {
             spread: 0,
             color: Color32::from_black_alpha(if dark { 120 } else { 38 }),
         };
-        v.popup_shadow = Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(30) };
+        let (blur, alpha) = if glass { (24, 50) } else { (16, 30) };
+        v.popup_shadow = Shadow { offset: [0, 4], blur, spread: 0, color: Color32::from_black_alpha(alpha) };
         v.menu_corner_radius = CornerRadius::same(8);
         v.extreme_bg_color = c.field_bg;
         v.text_edit_bg_color = Some(c.field_bg);

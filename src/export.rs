@@ -117,6 +117,9 @@ fn json_bookmark(lib: &Library, b: &Bookmark) -> Value {
     if !b.notes.trim().is_empty() {
         obj.insert("notes".into(), json!(b.notes));
     }
+    if let Some(original) = &b.original_url {
+        obj.insert("original_url".into(), json!(original));
+    }
     if !reading.is_null() {
         obj.insert("reading_list".into(), reading);
     }
@@ -186,6 +189,10 @@ mod tests {
             },
         )
         .unwrap();
+        // One switched to an archived copy.
+        let old = &lib.bookmarks[1];
+        let copy = format!("https://web.archive.org/web/2020/{}", old.url);
+        db.use_archived(&[(old.id, copy, "copy".into())]).unwrap();
         db.load().unwrap()
     }
 
@@ -236,6 +243,9 @@ mod tests {
         assert_eq!(back.bookmarks.iter().filter(|b| b.folder_id.is_none()).count(), 1, "crates.io stays unsorted");
         let q = back.bookmarks.iter().find(|b| b.title.starts_with("Q&A")).unwrap();
         assert_eq!(q.notes, "a note");
+        let rescued = back.bookmarks.iter().find(|b| b.url.starts_with("https://web.archive.org/")).unwrap();
+        assert_eq!(rescued.original_url, lib.bookmarks.iter().find_map(|b| b.original_url.clone()));
+        assert_ne!(rescued.domain(), "web.archive.org");
         assert_eq!(back.bookmarks.iter().filter(|b| b.read_state == ReadState::Unread).count(), 3);
         assert_eq!(back.tags.iter().find(|t| t.name == "art").unwrap().color, 2);
         assert_eq!(

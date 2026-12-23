@@ -41,7 +41,10 @@ impl Bench {
         }
         conn.execute_batch("COMMIT;").unwrap();
         drop(conn);
-        db.set_setting("icons", "off").unwrap();
+        // Nothing that would use the network.
+        for key in ["icons", "auto_check", "offline"] {
+            db.set_setting(key, "off").unwrap();
+        }
         let ctx = egui::Context::default();
         let app = BookmarkApp::with_db(&ctx, db);
         let mut bench = Bench { ctx, app, path, time: 0.0 };
@@ -177,4 +180,194 @@ fn shortcuts_never_hang() {
         }
     }
     assert_eq!(b.app.lib.bookmarks.len(), 60, "Ctrl+Z brought back each deleted bookmark");
+}
+
+fn result(id: Id, status: LinkStatus, code: Option<u16>) -> crate::linkcheck::CheckResult {
+    crate::linkcheck::CheckResult { id, status, code, final_url: None, detail: "x".into() }
+}
+
+#[test]
+fn weekly_check_reports_only_newly_broken_links() {
+    let mut b = Bench::new("weekly", 0);
+    let conn = rusqlite::Connection::open(&b.path).unwrap();
+    // Nothing listens on port 9: every address "can't connect", as when a site is down.
+    for id in 1..=6 {
+        conn.execute(
+            "INSERT INTO bookmarks (id, title, url, added_at) VALUES (?1, 'x', 'http://127.0.0.1:9/' || ?1, 1)",
+            [id],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    b.app.reload();
+    let save = |b: &mut Bench, r: &[crate::linkcheck::CheckResult]| {
+        let r = b.app.db.save_link_results(r);
+        b.app.write(r).unwrap();
+    };
+    save(
+        &mut b,
+        &[
+            result(1, LinkStatus::Ok, Some(200)),
+            result(2, LinkStatus::Broken, Some(404)),
+            result(3, LinkStatus::Ok, Some(200)),
+        ],
+    );
+    b.app.db.mark_links_ok(&[4]).unwrap();
+    b.app.db.use_archived(&[(5, "https://web.archive.org/web/2020/http://x.example/".into(), "copy".into())]).unwrap();
+    b.app.reload();
+
+    // What a weekly check makes of its results.
+    let mut results = vec![
+        result(1, LinkStatus::Broken, Some(404)),
+        result(2, LinkStatus::Broken, Some(404)),
+        result(3, LinkStatus::Uncertain, None),
+        result(6, LinkStatus::Uncertain, None),
+    ];
+    b.app.checking_weekly = true;
+    b.app.new_broken_seen = false;
+    b.app.note_newly_broken(&mut results);
+    b.app.checking_weekly = false;
+    assert_eq!(results.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 2, 6], "a site that is down keeps its result");
+    save(&mut b, &results);
+    assert_eq!(b.app.newly_broken(), [1], "2 was broken already");
+    b.frame(vec![]);
+    b.app.load_new_broken();
+    assert_eq!((b.app.newly_broken(), b.app.new_broken_seen), (vec![1], false), "survives a restart");
+    b.app.apply(&b.ctx.clone(), Action::ShowNewlyBroken);
+    b.frame(vec![]);
+    assert_eq!(b.app.visible_ids(), [1]);
+    assert!(b.app.new_broken_seen);
+
+    // A real run, a week later: skips the one marked as working and the archived copy.
+    rusqlite::Connection::open(&b.path).unwrap().execute("UPDATE bookmarks SET last_checked = 1", []).unwrap();
+    b.app.reload();
+    b.app.start_weekly_check();
+    assert_eq!(b.app.checker.as_ref().unwrap().total, 4);
+    assert!(b.app.newly_broken().is_empty(), "last week's news is cleared");
+    for _ in 0..300 {
+        b.frame(vec![]);
+        if b.app.checker.is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(b.app.checker.is_none() && !b.app.checking_weekly);
+    let status = |b: &Bench, id| b.app.lib.bookmark(id).unwrap().link_status;
+    assert_eq!(status(&b, 3), LinkStatus::Ok);
+    assert!(b.app.db.setting("auto_checked").is_some());
+
+    // A check asked for by hand takes over from the weekly one.
+    b.app.start_weekly_check();
+    assert!(b.app.can_check());
+    b.app.start_check(vec![1, 2]);
+    assert!(!b.app.checking_weekly);
+    assert_eq!(b.app.checker.as_ref().unwrap().total, 2);
+}
+
+#[test]
+fn rescued_links_can_go_back() {
+    let mut b = Bench::new("rescue", 5);
+    let r = b.app.db.save_link_results(&[result(1, LinkStatus::Broken, Some(404))]);
+    b.app.write(r).unwrap();
+    let before = b.app.lib.bookmark(1).unwrap().url.clone();
+    let copy = format!("https://web.archive.org/web/20190304112233/{before}");
+    let r = b.app.db.use_archived(&[(1, copy.clone(), "Wayback Machine copy".into())]);
+    b.app.write(r).unwrap();
+    let x = b.app.lib.bookmark(1).unwrap();
+    assert_eq!((x.url.as_str(), x.link_status), (copy.as_str(), LinkStatus::Ok));
+    assert_eq!(x.domain(), "site0.example", "still shown under its own website");
+    assert!(x.is_page(&before));
+    b.app.search = "site:site0".into();
+    b.frame(vec![]);
+    assert!(b.app.visible_ids().contains(&1));
+    b.app.apply(&b.ctx.clone(), Action::UseOriginal(vec![1]));
+    let x = b.app.lib.bookmark(1).unwrap();
+    assert_eq!((x.url.as_str(), x.original_url.as_deref()), (before.as_str(), None));
+    assert_eq!(x.link_status, LinkStatus::Unchecked);
+}
+
+#[test]
+fn offline_copies_follow_the_reading_list() {
+    let mut b = Bench::new("offline", 3);
+    // A folder of its own: copies are kept next to the database.
+    let dir = std::env::temp_dir().join(format!("mobe-ui-offline-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    b.app.db.backup_to(&dir.join("bookmarks.db")).unwrap();
+    b.app.db = Db::open(&dir.join("bookmarks.db")).unwrap().0;
+    b.app.reload();
+    let files = crate::offline::folder(b.app.db.path());
+    std::fs::create_dir_all(&files).unwrap();
+    let copy = |b: &Bench, id: Id, file: Option<&str>, manual| crate::db::OfflineCopy {
+        url: b.app.lib.bookmark(id).unwrap().url.clone(),
+        saved_at: 1,
+        file: file.map(Into::into),
+        error: file.is_none().then(|| "No article".into()),
+        bytes: 10,
+        manual,
+    };
+    let r = b.app.db.set_read_state(&[1, 2], ReadState::Unread);
+    b.app.write(r).unwrap();
+    for (id, name, manual) in
+        [(1, "1-0000000a.html", false), (2, "2-0000000b.html", false), (3, "3-0000000c.html", true)]
+    {
+        std::fs::write(files.join(name), "page").unwrap();
+        let c = copy(&b, id, Some(name), manual);
+        b.app.record_copy(id, c);
+    }
+    // An update that fails keeps the copy there is.
+    let c = copy(&b, 1, None, false);
+    b.app.record_copy(1, c);
+    assert!(b.app.copy_of(b.app.lib.bookmark(1).unwrap()).is_some());
+    // Read and taken off the list: the copy goes at the next start. By hand: it stays.
+    let r = b.app.db.set_read_state(&[1], ReadState::None);
+    b.app.write(r).unwrap();
+    b.app.tidy_offline();
+    assert!(!files.join("1-0000000a.html").exists());
+    assert!(files.join("2-0000000b.html").exists() && files.join("3-0000000c.html").exists());
+    // A file that disappeared is noticed.
+    std::fs::remove_file(files.join("2-0000000b.html")).unwrap();
+    b.app.tidy_offline();
+    assert_eq!(b.app.offline.len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reading_list_by_age() {
+    let mut b = Bench::new("age", 4);
+    let conn = rusqlite::Connection::open(&b.path).unwrap();
+    for (id, days) in [(1, 0), (2, 20), (3, 100), (4, 500)] {
+        conn.execute("UPDATE bookmarks SET read_state = 1, added_at = ?1 WHERE id = ?2", (days_ago(days) + 60, id))
+            .unwrap();
+    }
+    drop(conn);
+    b.app.reload();
+    b.app.view = View::ReadLater;
+    for (age, n) in Age::ALL.into_iter().zip([4, 1, 2, 2, 1, 1]) {
+        b.app.age = age;
+        b.frame(vec![]);
+        assert_eq!(b.app.visible_ids().len(), n, "{}", age.label());
+    }
+}
+
+/// Draws every dialog and the selection bar, with glass on and off.
+#[test]
+fn draws_everything() {
+    let mut b = Bench::new("draw", 30);
+    for glass in [true, false] {
+        b.app.glass = glass;
+        b.app.applied_dark = None;
+        b.app.selected = vec![1, 2, 3];
+        b.app.notify("Hello");
+        b.frame(vec![]);
+        b.frame(vec![]);
+        let ctx = b.ctx.clone();
+        for action in [Action::OpenSettings, Action::AddBookmark, Action::OpenBackups, Action::OpenUpdates] {
+            b.app.apply(&ctx, action);
+            b.frame(vec![]);
+            b.frame(vec![]);
+            assert!(b.app.dialog.is_some());
+            b.press(Key::Escape);
+            b.app.dialog = None;
+        }
+    }
 }

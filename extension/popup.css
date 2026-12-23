@@ -101,6 +101,10 @@ textarea.field { resize: vertical; min-height: 56px; }
 .suggestions .chip.active { border-color: var(--accent); }
 .suggestions .new { background: var(--field); color: var(--text-2); }
 
+.suggested { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.suggested .chip { border: 0; padding: 1px 9px; cursor: pointer; font-family: inherit; }
+.suggested .chip:hover { filter: brightness(.95); }
+
 /* ---- checkbox ---- */
 .check { display: flex; align-items: center; gap: 8px; margin-top: 14px; cursor: pointer; user-select: none; }
 .check input { position: absolute; opacity: 0; pointer-events: none; }

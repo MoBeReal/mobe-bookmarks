@@ -107,6 +107,34 @@ pub struct Bookmark {
     pub last_checked: Option<i64>,
     pub check_detail: Option<String>,
     pub final_url: Option<String>,
+    /// For a bookmark switched to the Wayback Machine's copy: the address it had before.
+    pub original_url: Option<String>,
+}
+
+impl Bookmark {
+    /// The website this is about (for a copy in the Wayback Machine, the original one).
+    pub fn domain(&self) -> String {
+        domain_of(self.original_url.as_deref().unwrap_or(&self.url))
+    }
+
+    /// Whether `url` is this bookmark's page, now or before it was switched to an archived copy.
+    pub fn is_page(&self, url: &str) -> bool {
+        self.url == url || self.original_url.as_deref() == Some(url)
+    }
+}
+
+/// A page kept for reading offline (see `offline.rs`).
+#[derive(Clone, Debug)]
+pub struct OfflineCopy {
+    /// The address it was saved from.
+    pub url: String,
+    pub saved_at: i64,
+    /// File name in the "Offline copies" folder. None: it couldn't be saved.
+    pub file: Option<String>,
+    pub error: Option<String>,
+    pub bytes: i64,
+    /// Asked for by hand, so it is kept even when the bookmark leaves the reading list.
+    pub manual: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -373,6 +401,25 @@ fn migrate(conn: &Connection) -> rusqlite::Result<bool> {
              PRAGMA user_version = 5;
              COMMIT;",
         )?;
+        version = 5;
+    }
+    if version < 6 {
+        // Version 6 (app 0.11) adds rescued links and offline copies.
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE bookmarks ADD COLUMN original_url TEXT;
+             CREATE TABLE offline (
+                bookmark_id INTEGER PRIMARY KEY REFERENCES bookmarks(id) ON DELETE CASCADE,
+                url         TEXT NOT NULL,
+                saved_at    INTEGER NOT NULL,
+                file        TEXT,
+                error       TEXT,
+                bytes       INTEGER NOT NULL DEFAULT 0,
+                manual      INTEGER NOT NULL DEFAULT 0
+             );
+             PRAGMA user_version = 6;
+             COMMIT;",
+        )?;
     }
     Ok(fresh)
 }
@@ -445,7 +492,7 @@ impl Db {
             .conn
             .prepare(
                 "SELECT id, folder_id, title, url, notes, read_state, link_status, added_at, deleted_at,
-                        last_checked, check_detail, final_url, position
+                        last_checked, check_detail, final_url, position, original_url
                  FROM bookmarks",
             )?
             .query_map([], |r| {
@@ -465,6 +512,7 @@ impl Db {
                     check_detail: r.get(10)?,
                     final_url: r.get(11)?,
                     position: r.get(12)?,
+                    original_url: r.get(13)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?
@@ -516,7 +564,8 @@ impl Db {
             "UPDATE bookmarks SET folder_id = ?1, title = ?2, url = ?3, notes = ?4, read_state = ?5,
                  link_status = CASE WHEN ?6 THEN 0 ELSE link_status END,
                  check_detail = CASE WHEN ?6 THEN NULL ELSE check_detail END,
-                 final_url = CASE WHEN ?6 THEN NULL ELSE final_url END
+                 final_url = CASE WHEN ?6 THEN NULL ELSE final_url END,
+                 original_url = CASE WHEN ?6 THEN NULL ELSE original_url END
              WHERE id = ?7",
             params![b.folder_id, b.title, b.url, b.notes, b.read_state.to_i64(), reset_status, id],
         )?;
@@ -714,13 +763,81 @@ impl Db {
         let mut n = 0;
         for id in ids {
             n += tx.execute(
-                "UPDATE bookmarks SET url = final_url, final_url = NULL, link_status = 1, check_detail = 'Address updated'
+                "UPDATE bookmarks SET url = final_url, final_url = NULL, link_status = 1, check_detail = 'Address updated',
+                     original_url = NULL
                  WHERE id = ?1 AND link_status = 2 AND final_url IS NOT NULL",
                 [id],
             )?;
         }
         tx.commit()?;
         Ok(n)
+    }
+
+    /// Switches bookmarks to an archived copy: (id, copy's address, description). The address
+    /// they had is remembered, so this can be reversed.
+    pub fn use_archived(&mut self, copies: &[(Id, String, String)]) -> rusqlite::Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut n = 0;
+        for (id, url, detail) in copies {
+            n += tx.execute(
+                "UPDATE bookmarks SET original_url = COALESCE(original_url, url), url = ?1, final_url = NULL,
+                     link_status = 1, check_detail = ?2
+                 WHERE id = ?3",
+                params![url, detail, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Undoes `use_archived`. The link has to be checked again.
+    pub fn use_original(&mut self, ids: &[Id]) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        for id in ids {
+            tx.execute(
+                "UPDATE bookmarks SET url = original_url, original_url = NULL, final_url = NULL, link_status = 0,
+                     check_detail = NULL, last_checked = NULL
+                 WHERE id = ?1 AND original_url IS NOT NULL",
+                [id],
+            )?;
+        }
+        tx.commit()
+    }
+
+    // ---- offline copies ---------------------------------------------------
+
+    pub fn offline_copies(&self) -> rusqlite::Result<HashMap<Id, OfflineCopy>> {
+        let mut stmt =
+            self.conn.prepare("SELECT bookmark_id, url, saved_at, file, error, bytes, manual FROM offline")?;
+        let rows = stmt.query_map([], |r| {
+            let copy = OfflineCopy {
+                url: r.get(1)?,
+                saved_at: r.get(2)?,
+                file: r.get(3)?,
+                error: r.get(4)?,
+                bytes: r.get(5)?,
+                manual: r.get(6)?,
+            };
+            Ok((r.get::<_, Id>(0)?, copy))
+        })?;
+        rows.collect()
+    }
+
+    /// Records a copy. Does nothing if the bookmark was deleted for good in the meantime.
+    pub fn save_offline(&self, id: Id, c: &OfflineCopy) -> rusqlite::Result<bool> {
+        self.conn
+            .execute(
+                "INSERT INTO offline (bookmark_id, url, saved_at, file, error, bytes, manual)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE EXISTS (SELECT 1 FROM bookmarks WHERE id = ?1)
+                 ON CONFLICT(bookmark_id) DO UPDATE SET
+                     url = ?2, saved_at = ?3, file = ?4, error = ?5, bytes = ?6, manual = ?7",
+                params![id, c.url, c.saved_at, c.file, c.error, c.bytes, c.manual],
+            )
+            .map(|n| n > 0)
+    }
+
+    pub fn forget_offline(&self, id: Id) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM offline WHERE bookmark_id = ?1", [id]).map(|_| ())
     }
 
     /// Clears a link problem the user knows is fine.
@@ -1120,8 +1237,8 @@ fn import_nodes(tx: &Transaction, nodes: &[Node], folder: Option<Id>, ctx: &mut 
                     }
                 };
                 tx.execute(
-                    "INSERT INTO bookmarks (folder_id, title, url, notes, read_state, added_at, position)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "INSERT INTO bookmarks (folder_id, title, url, notes, read_state, added_at, position, original_url)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![
                         folder,
                         title,
@@ -1132,7 +1249,8 @@ fn import_nodes(tx: &Transaction, nodes: &[Node], folder: Option<Id>, ctx: &mut 
                             ctx.undated += 1;
                             now() - ctx.undated
                         }),
-                        position
+                        position,
+                        link.original_url
                     ],
                 )?;
                 let bid = tx.last_insert_rowid();
