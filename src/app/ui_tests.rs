@@ -244,11 +244,10 @@ fn weekly_check_reports_only_newly_broken_links() {
     b.app.start_weekly_check();
     assert_eq!(b.app.checker.as_ref().unwrap().total, 4);
     assert!(b.app.newly_broken().is_empty(), "last week's news is cleared");
-    for _ in 0..300 {
+    // Windows tries a refused connection again for about two seconds, so this can take a while.
+    let started = Instant::now();
+    while b.app.checker.is_some() && started.elapsed().as_secs() < 60 {
         b.frame(vec![]);
-        if b.app.checker.is_none() {
-            break;
-        }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(b.app.checker.is_none() && !b.app.checking_weekly);
@@ -328,7 +327,9 @@ fn offline_copies_follow_the_reading_list() {
     std::fs::remove_file(files.join("2-0000000b.html")).unwrap();
     b.app.tidy_offline();
     assert_eq!(b.app.offline.len(), 1);
-    std::fs::remove_dir_all(dir).unwrap();
+    // Windows doesn't delete a database that is still open.
+    drop(b);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
