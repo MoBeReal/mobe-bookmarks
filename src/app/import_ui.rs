@@ -298,8 +298,7 @@ impl BookmarkApp {
                 tag_colors: Some(&st.tag_colors),
             };
             self.backup_before(crate::backups::Reason::BeforeImport);
-            let result = self.db.import(&selected, &opts);
-            if let Some(report) = self.write(result) {
+            if let Some(report) = self.change(|db| db.import(&selected, &opts)) {
                 let mut msg = format!("Imported {}", items(&source, report.added));
                 if report.duplicates > 0 {
                     msg += &format!("  ·  {} already saved", thousands(report.duplicates));
@@ -312,7 +311,7 @@ impl BookmarkApp {
                     };
                     msg += &format!("  ·  {what} skipped");
                 }
-                self.notify(msg);
+                self.notify_done(msg);
                 self.search.clear();
                 self.expanded.extend(self.lib.folders.iter().map(|f| f.id));
                 self.view = match report.container_id {

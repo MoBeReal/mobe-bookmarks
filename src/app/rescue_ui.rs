@@ -148,16 +148,13 @@ impl BookmarkApp {
             }
             close = widgets::ghost_button(ui, "Close").clicked();
         });
-        if switch {
-            let r = self.db.use_archived(&chosen);
-            if let Some(n) = self.write(r) {
-                self.notify(format!(
-                    "{} switched to the archived {}",
-                    count_label(n),
-                    if n == 1 { "copy" } else { "copies" }
-                ));
-                return true;
-            }
+        if switch && let Some(n) = self.change(|db| db.use_archived(&chosen)) {
+            self.notify_done(format!(
+                "{} switched to the archived {}",
+                count_label(n),
+                if n == 1 { "copy" } else { "copies" }
+            ));
+            return true;
         }
         close
     }

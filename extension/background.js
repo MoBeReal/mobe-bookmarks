@@ -1,4 +1,4 @@
-// MoBe Bookmarks extension: right-click menu, keyboard shortcut, and the ✓ on the toolbar
+// MoBe Bookmarks extension: right-click menu, keyboard shortcuts, address bar search, and the ✓ on the toolbar
 // button for pages that are already saved. The save window itself is popup.js.
 
 const HOST = "com.mobe.bookmarks";
@@ -57,7 +57,18 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
+let openedToSearch = 0; // when the search shortcut was pressed
+
 chrome.commands.onCommand.addListener(async (command, tab) => {
+  if (command === "search") {
+    openedToSearch = Date.now();
+    try {
+      await chrome.action.openPopup();
+    } catch {
+      openedToSearch = 0; // no window to open it in
+    }
+    return;
+  }
   if (command !== "reading-list") return;
   tab = tab || (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
   if (tab) quickSave(tab, tab.url, tab.title, true);
@@ -93,6 +104,42 @@ function flash(tab, text, color, title) {
   chrome.action.setTitle({ tabId: tab.id, title });
   setTimeout(() => showState(tab.id), 3500);
 }
+
+// ---- searching from the address bar: "mobe", a space, then the words -----------
+
+const xml = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+let lastTyped = 0;
+
+chrome.omnibox?.setDefaultSuggestion({ description: "Search MoBe Bookmarks" });
+
+chrome.omnibox?.onInputChanged.addListener((text, suggest) => {
+  const mine = ++lastTyped;
+  // Wait for a pause in the typing: each search starts the helper.
+  setTimeout(async () => {
+    if (mine !== lastTyped || !text.trim()) return;
+    const answer = await ask({ cmd: "search", query: text, limit: 8 });
+    if (mine !== lastTyped) return;
+    const n = answer.ok ? answer.total : 0;
+    chrome.omnibox.setDefaultSuggestion({
+      description: !answer.ok ? xml(problemText(answer)) : n ? `${n} in MoBe Bookmarks: Enter opens the first` : "Nothing found in MoBe Bookmarks",
+    });
+    if (!answer.ok) return;
+    suggest(answer.results.map((b) => ({ content: b.url, description: `${xml(b.title || b.url)} <dim>- ${xml(b.site)}</dim>` })));
+  }, 150);
+});
+
+chrome.omnibox?.onInputEntered.addListener(async (text, disposition) => {
+  lastTyped++;
+  let url = text;
+  // Not one of the suggestions: open the best match.
+  if (!/^(https?|ftp|file):\/\//i.test(text)) {
+    const answer = await ask({ cmd: "search", query: text, limit: 1 });
+    if (!answer.ok || !answer.results.length) return;
+    url = answer.results[0].url;
+  }
+  if (disposition === "currentTab") chrome.tabs.update({ url });
+  else chrome.tabs.create({ url, active: disposition === "newForegroundTab" });
+});
 
 // ---- ✓ on the toolbar button for saved pages -------------------------------
 
@@ -142,7 +189,12 @@ chrome.windows.onFocusChanged.addListener(() => {
 });
 
 // The save window reports what it did.
-chrome.runtime.onMessage.addListener((message) => {
+chrome.runtime.onMessage.addListener((message, _sender, reply) => {
+  if (message && message.type === "opened") {
+    reply({ search: Date.now() - openedToSearch < 3000 });
+    openedToSearch = 0;
+    return;
+  }
   if (message && message.type === "changed" && message.url) {
     remember(message.url, message.saved);
     if (message.tabId !== undefined) showState(message.tabId);

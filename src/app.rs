@@ -9,9 +9,10 @@ use eframe::egui::{
     ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
-use crate::db::{self, Bookmark, BookmarkInput, Db, Id, Library, LinkStatus, ReadState, TrashReceipt};
+use crate::db::{self, Bookmark, BookmarkInput, Db, Id, Library, LinkStatus, ReadState};
 use crate::search::days_ago;
 use crate::theme;
+use crate::undo::Change;
 use crate::widgets::{self, Icon, NavItem};
 
 mod backup_ui;
@@ -270,6 +271,8 @@ enum DeleteTarget {
     },
     /// Move every bookmark that isn't in a folder to the Trash.
     TrashUnsorted,
+    /// Keep one copy of each page that is saved more than once.
+    Duplicates,
     /// Tags are deleted directly (they hold no bookmarks).
     Tag(Id),
     /// Permanent deletes, from the Trash.
@@ -343,7 +346,11 @@ enum Action {
     RestoreBookmark(Id),
     RestoreFolder(Id),
     AskDeleteForever(DeleteTarget),
-    Undo(TrashReceipt),
+    Undo,
+    Redo,
+    /// Duplicates: keep this copy only.
+    KeepOnly(Id),
+    AskCleanDuplicates,
     CheckLinks(Vec<Id>),
     StopCheck,
     UseNewAddress(Vec<Id>),
@@ -365,9 +372,18 @@ struct Toast {
     error: bool,
     /// Time it appeared (0 until first drawn).
     started: f64,
-    /// Offer "Undo" for a move to the Trash.
-    undo: Option<TrashReceipt>,
+    /// Offer "Undo" for the last change.
+    undo: bool,
 }
+
+/// A change that can be undone (or done again), and how it was announced.
+struct UndoStep {
+    label: String,
+    change: Change,
+}
+
+/// How many changes can be undone.
+const UNDO_STEPS: usize = 100;
 
 /// Everything the list depends on; when it changes, the list is worked out again.
 #[derive(PartialEq, Eq)]
@@ -436,6 +452,11 @@ pub struct BookmarkApp {
     anchor: Option<Id>,
     dialog: Option<Dialog>,
     toast: Option<Toast>,
+    /// Changes that can be undone, and undone ones that can be done again; the latest is last.
+    undo: Vec<UndoStep>,
+    redo: Vec<UndoStep>,
+    /// The last write changed something, and hasn't been announced yet.
+    unannounced: bool,
     /// The link check in progress, if any.
     checker: Option<crate::linkcheck::Checker>,
     /// Results not yet saved (they are saved a few times a second, not one by one).
@@ -472,6 +493,10 @@ pub struct BookmarkApp {
     show_icons: bool,
     logo: Option<egui::TextureHandle>,
     updates: update_ui::Updates,
+    /// Copies the backups to a second folder, if one was chosen.
+    second_copy: crate::backups::SecondCopy,
+    /// The window's place when it was last neither minimized nor closed (see `save`).
+    window_place: Option<String>,
     /// Last seen database version, to notice bookmarks saved from the browser.
     db_version: i64,
     /// Last "saved from your browser" message already shown.
@@ -491,6 +516,9 @@ impl BookmarkApp {
         let mut app = Self::with_db(&cc.egui_ctx, db);
         app.see_through = see_through;
         app.tidy_offline();
+        app.window_place = cc.storage.and_then(|s| s.get_string(WINDOW_KEY));
+        // Today's backup, and any made while the folder wasn't there.
+        app.second_copy.start(&app.db);
         if app.db.setting("glass_notice").as_deref() == Some("yes") {
             let _ = app.db.set_setting("glass_notice", "no");
             app.notify_error("Glass effects were turned off: the app didn\u{2019}t open properly with them last time");
@@ -539,6 +567,9 @@ impl BookmarkApp {
             anchor: None,
             dialog: None,
             toast: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            unannounced: false,
             checker: None,
             check_pending: Vec::new(),
             check_saved_at: 0.0,
@@ -567,6 +598,8 @@ impl BookmarkApp {
             show_icons,
             logo: load_logo(ctx),
             updates,
+            second_copy: Default::default(),
+            window_place: None,
             db_version: 0,
             browser_seen: None,
             focus_search: false,
@@ -585,8 +618,19 @@ impl BookmarkApp {
     }
 
     fn reload(&mut self) {
+        self.reload_and_compare(false);
+    }
+
+    /// Loads the library again. With `compare`, returns what is different from before.
+    fn reload_and_compare(&mut self, compare: bool) -> Change {
+        let mut change = Change::default();
         match self.db.load() {
-            Ok(lib) => self.lib = lib,
+            Ok(lib) => {
+                if compare {
+                    change = Change::between(&self.lib, &lib);
+                }
+                self.lib = lib;
+            }
             Err(e) => self.notify_error(format!("Could not read the database: {e}")),
         }
         self.revision += 1;
@@ -601,6 +645,7 @@ impl BookmarkApp {
         if view_gone {
             self.view = View::All;
         }
+        change
     }
 
     fn poll_icons(&mut self, ctx: &egui::Context) {
@@ -620,19 +665,35 @@ impl BookmarkApp {
         if let Err(e) = crate::backups::make(&self.db, reason) {
             self.notify_error(e);
         }
+        self.second_copy.start(&self.db);
     }
 
     fn notify(&mut self, msg: impl Into<String>) {
-        self.toast = Some(Toast { message: msg.into(), error: false, started: 0.0, undo: None });
+        self.toast = Some(Toast { message: msg.into(), error: false, started: 0.0, undo: false });
     }
 
-    /// Message with an "Undo" button, after something was moved to the Trash.
-    fn notify_undo(&mut self, msg: impl Into<String>, receipt: TrashReceipt) {
-        self.toast = Some(Toast { message: msg.into(), error: false, started: 0.0, undo: Some(receipt) });
+    /// Announces what `change` just did, with an "Undo" button.
+    fn notify_done(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        // Nothing to undo if nothing changed (a tag the bookmarks already had, say).
+        let undo = std::mem::take(&mut self.unannounced);
+        if undo && let Some(step) = self.undo.last_mut() {
+            step.label = msg.clone();
+        }
+        self.toast = Some(Toast { message: msg, error: false, started: 0.0, undo });
+    }
+
+    /// Names the change just made for "Undone: …", without a message now.
+    fn label_change(&mut self, label: String) {
+        if std::mem::take(&mut self.unannounced)
+            && let Some(step) = self.undo.last_mut()
+        {
+            step.label = label;
+        }
     }
 
     fn notify_error(&mut self, msg: impl Into<String>) {
-        self.toast = Some(Toast { message: msg.into(), error: true, started: 0.0, undo: None });
+        self.toast = Some(Toast { message: msg.into(), error: true, started: 0.0, undo: false });
     }
 
     /// Runs a database write, reloads, and reports failures.
@@ -646,6 +707,72 @@ impl BookmarkApp {
                 self.notify_error(format!("Could not save: {e}"));
                 None
             }
+        }
+    }
+
+    /// Like `write`, for changes to the bookmarks that can be undone.
+    fn change<T>(&mut self, f: impl FnOnce(&mut Db) -> rusqlite::Result<T>) -> Option<T> {
+        // Something saved from the browser this very moment isn't part of the change.
+        if self.db.data_version() != self.db_version {
+            self.reload();
+        }
+        self.unannounced = false;
+        match f(&mut self.db) {
+            Ok(v) => {
+                let change = self.reload_and_compare(true);
+                if !change.is_empty() {
+                    self.undo.push(UndoStep { label: "Change".into(), change });
+                    if self.undo.len() > UNDO_STEPS {
+                        self.undo.remove(0);
+                    }
+                    self.redo.clear();
+                    self.unannounced = true;
+                    // The button on an older message would undo this instead.
+                    if let Some(t) = &mut self.toast {
+                        t.undo = false;
+                    }
+                }
+                Some(v)
+            }
+            Err(e) => {
+                self.notify_error(format!("Could not save: {e}"));
+                None
+            }
+        }
+    }
+
+    /// After something that can't be undone: what came before it can't be either.
+    fn forget_undo(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+
+    /// Undoes the last change, or does the last undone one again.
+    fn undo_or_redo(&mut self, undo: bool) {
+        let Some(step) = (if undo { self.undo.pop() } else { self.redo.pop() }) else {
+            self.notify(if undo { "Nothing to undo" } else { "Nothing to redo" });
+            return;
+        };
+        if self.db.data_version() != self.db_version {
+            self.reload();
+        }
+        match self.db.revert(&step.change) {
+            Ok(same_ids) => {
+                let change = self.reload_and_compare(true);
+                self.notify(format!("{}: {}", if undo { "Undone" } else { "Done again" }, step.label));
+                let back = UndoStep { label: step.label, change };
+                if undo {
+                    self.redo.push(back)
+                } else {
+                    self.undo.push(back)
+                }
+                if !same_ids {
+                    self.forget_undo();
+                }
+                // Clean-ups move offline copies between bookmarks.
+                self.offline = self.db.offline_copies().unwrap_or_default();
+            }
+            Err(e) => self.notify_error(format!("Could not undo: {e}")),
         }
     }
 
@@ -1168,7 +1295,7 @@ impl BookmarkApp {
                     };
                 }
                 if self.view == View::Duplicates && self.search.trim().is_empty() && count > 0 {
-                    sub = format!("{sub} saved more than once. Delete the copies you don\u{2019}t need.");
+                    sub = format!("{sub} saved more than once");
                 }
                 if self.view == View::Trash && self.search.trim().is_empty() {
                     sub = self.trash_summary();
@@ -1210,6 +1337,15 @@ impl BookmarkApp {
                         .clicked()
                     {
                         actions.push(Action::AskDeleteUnsorted);
+                    }
+                    ui.add_space(4.0);
+                }
+                if self.view == View::Duplicates && self.search.trim().is_empty() && count > 0 {
+                    if widgets::ghost_button(ui, "Clean up…")
+                        .on_hover_text("Keep one copy of each page, with the tags and notes of all its copies")
+                        .clicked()
+                    {
+                        actions.push(Action::AskCleanDuplicates);
                     }
                     ui.add_space(4.0);
                 }
@@ -1816,6 +1952,14 @@ impl BookmarkApp {
         if ui.button("Copy link").clicked() {
             actions.push(Action::CopyLink(b.id));
         }
+        if self.view == View::Duplicates
+            && ui
+                .button("Keep only this copy")
+                .on_hover_text("It gets the tags and notes of the others, which go to the Trash")
+                .clicked()
+        {
+            actions.push(Action::KeepOnly(b.id));
+        }
         ui.separator();
         match b.read_state {
             ReadState::None => {
@@ -1935,23 +2079,19 @@ impl BookmarkApp {
             }
             Action::TagMany(ids, tag) => {
                 let name = self.lib.tag(tag).map(|t| t.name.clone()).unwrap_or_default();
-                let r = self.db.add_tag_to(&ids, tag);
-                if self.write(r).is_some() {
-                    self.notify(format!("Tagged \u{201C}{name}\u{201D}  ·  {}", count_label(ids.len())));
+                if self.change(|db| db.add_tag_to(&ids, tag)).is_some() {
+                    self.notify_done(format!("Tagged \u{201C}{name}\u{201D}  ·  {}", count_label(ids.len())));
                 }
             }
             Action::MoveFolder(id, parent) => {
                 let ok = self.lib.folder(id).is_some() && parent.is_none_or(|p| !self.lib.descendants(id).contains(&p));
-                if ok {
-                    let r = self.db.move_folder(id, parent);
-                    if self.write(r).is_some() {
-                        if let Some(p) = parent {
-                            self.expanded.insert(p);
-                        }
-                        let name = self.lib.folder(id).map(|f| f.name.clone()).unwrap_or_default();
-                        let to = parent.map(|p| self.lib.folder_path(p)).unwrap_or_else(|| "the top level".into());
-                        self.notify(format!("Moved \u{201C}{}\u{201D} to {to}", short(&name)));
+                if ok && self.change(|db| db.move_folder(id, parent)).is_some() {
+                    if let Some(p) = parent {
+                        self.expanded.insert(p);
                     }
+                    let name = self.lib.folder(id).map(|f| f.name.clone()).unwrap_or_default();
+                    let to = parent.map(|p| self.lib.folder_path(p)).unwrap_or_else(|| "the top level".into());
+                    self.notify_done(format!("Moved \u{201C}{}\u{201D} to {to}", short(&name)));
                 }
             }
             Action::Reorder { target, after, ids } => {
@@ -1970,10 +2110,13 @@ impl BookmarkApp {
                     order.insert(at + k, *id);
                 }
                 let moved_in = ids.iter().any(|id| self.lib.bookmark(*id).is_some_and(|b| b.folder_id != folder));
-                let r = self.db.set_order(folder, &order);
-                if self.write(r).is_some() && moved_in {
-                    let name = folder.map(|f| self.lib.folder_path(f)).unwrap_or_else(|| "Unsorted".into());
-                    self.notify(format!("Moved to {name}"));
+                if self.change(|db| db.set_order(folder, &order)).is_some() {
+                    if moved_in {
+                        let name = folder.map(|f| self.lib.folder_path(f)).unwrap_or_else(|| "Unsorted".into());
+                        self.notify_done(format!("Moved to {name}"));
+                    } else {
+                        self.label_change("New order".into());
+                    }
                 }
             }
             Action::AskMerge { target, dragged } => {
@@ -2046,28 +2189,25 @@ impl BookmarkApp {
             Action::TrashMany(ids) => {
                 let first =
                     ids.first().and_then(|id| self.lib.bookmark(*id)).map(|b| b.title.clone()).unwrap_or_default();
-                let r = self.db.trash_bookmarks(&ids);
-                if let Some(receipt) = self.write(r) {
+                if self.change(|db| db.trash_bookmarks(&ids)).is_some() {
                     let msg = if ids.len() == 1 {
                         format!("\u{201C}{}\u{201D} moved to Trash", short(&first))
                     } else {
                         format!("{} moved to Trash", count_label(ids.len()))
                     };
-                    self.notify_undo(msg, receipt);
+                    self.notify_done(msg);
                 }
             }
             Action::RestoreBookmark(id) => {
-                let r = self.db.restore_bookmark(id);
-                if self.write(r).is_some() {
-                    self.notify("Bookmark restored");
+                if self.change(|db| db.restore_bookmark(id)).is_some() {
+                    self.notify_done("Bookmark restored");
                 }
             }
             Action::RestoreFolder(id) => {
                 let n = self.lib.trash_folder_count(id);
-                let r = self.db.restore_folder(id);
-                if self.write(r).is_some() {
+                if self.change(|db| db.restore_folder(id)).is_some() {
                     self.expanded.insert(id);
-                    self.notify(if n == 0 {
+                    self.notify_done(if n == 0 {
                         "Folder restored".to_string()
                     } else {
                         format!("Folder and {} restored", count_label(n))
@@ -2130,15 +2270,17 @@ impl BookmarkApp {
                 }
             }
             Action::UseNewAddress(ids) => {
-                let r = self.db.use_new_addresses(&ids);
-                if let Some(n) = self.write(r) {
-                    self.notify(if n == 1 { "Address updated".to_string() } else { format!("{n} addresses updated") });
+                if let Some(n) = self.change(|db| db.use_new_addresses(&ids)) {
+                    self.notify_done(if n == 1 {
+                        "Address updated".to_string()
+                    } else {
+                        format!("{n} addresses updated")
+                    });
                 }
             }
             Action::MarkLinksOk(ids) => {
-                let r = self.db.mark_links_ok(&ids);
-                if self.write(r).is_some() {
-                    self.notify(if ids.len() == 1 {
+                if self.change(|db| db.mark_links_ok(&ids)).is_some() {
+                    self.notify_done(if ids.len() == 1 {
                         "Marked as working".to_string()
                     } else {
                         format!("{} marked as working", count_label(ids.len()))
@@ -2150,9 +2292,8 @@ impl BookmarkApp {
                 None => self.notify("Already an archived copy"),
             },
             Action::UseOriginal(ids) => {
-                let r = self.db.use_original(&ids);
-                if self.write(r).is_some() {
-                    self.notify("Back to the original address");
+                if self.change(|db| db.use_original(&ids)).is_some() {
+                    self.notify_done("Back to the original address");
                 }
             }
             Action::ShowNewlyBroken => {
@@ -2183,21 +2324,41 @@ impl BookmarkApp {
                     }
                 }
             }
-            Action::Undo(receipt) => {
-                let r = self.db.undo_trash(&receipt);
-                if self.write(r).is_some() {
-                    self.notify("Restored");
+            Action::Undo => self.undo_or_redo(true),
+            Action::Redo => self.undo_or_redo(false),
+            Action::KeepOnly(id) => {
+                let others = self.lib.other_copies(id);
+                self.merge_copies(&[(id, others)]);
+            }
+            Action::AskCleanDuplicates => {
+                let groups = self.lib.copies_to_merge();
+                let n: usize = groups.iter().map(|(_, others)| others.len()).sum();
+                if n > 0 {
+                    let pages =
+                        if groups.len() == 1 { "1 page is".into() } else { format!("{} pages are", groups.len()) };
+                    let extra = if n == 1 { "1 extra copy".to_string() } else { format!("{n} extra copies") };
+                    self.dialog = Some(Dialog::Confirm {
+                        title: "Clean up duplicates?".into(),
+                        message: format!(
+                            "{pages} saved more than once. One copy of each is kept, with the tags and notes of all \
+                             its copies: the oldest one that is in a folder and isn\u{2019}t broken. The {extra} will \
+                             go to the Trash.\n\nTo choose which copy stays, right-click it and pick \
+                             \u{201C}Keep only this copy\u{201D}."
+                        ),
+                        confirm: format!("Move {extra} to Trash"),
+                        target: DeleteTarget::Duplicates,
+                        alt: None,
+                    });
                 }
             }
             Action::SetReadState(ids, state) => {
-                let r = self.db.set_read_state(&ids, state);
-                if self.write(r).is_some() {
+                if self.change(|db| db.set_read_state(&ids, state)).is_some() {
                     let what = match state {
                         ReadState::Unread => "Added to reading list",
                         ReadState::Read => "Marked as read",
                         ReadState::None => "Removed from reading list",
                     };
-                    self.notify(if ids.len() == 1 {
+                    self.notify_done(if ids.len() == 1 {
                         what.to_string()
                     } else {
                         format!("{what}  ·  {}", count_label(ids.len()))
@@ -2205,13 +2366,12 @@ impl BookmarkApp {
                 }
             }
             Action::Move(ids, folder) => {
-                let r = self.db.move_bookmarks(&ids, folder);
-                if self.write(r).is_some() {
+                if self.change(|db| db.move_bookmarks(&ids, folder)).is_some() {
                     let name = folder.map(|f| self.lib.folder_path(f)).unwrap_or_else(|| "Unsorted".into());
                     if let Some(f) = folder {
                         self.expanded.insert(f);
                     }
-                    self.notify(if ids.len() == 1 {
+                    self.notify_done(if ids.len() == 1 {
                         format!("Moved to {name}")
                     } else {
                         format!("{} moved to {name}", count_label(ids.len()))
@@ -2242,12 +2402,8 @@ impl BookmarkApp {
                     let name = f.name.clone();
                     if n == 0 {
                         // Nothing inside: no question needed, and it can be undone.
-                        let r = self.db.trash_folder(id, false);
-                        if let Some(receipt) = self.write(r) {
-                            self.notify_undo(
-                                format!("Folder \u{201C}{}\u{201D} moved to Trash", short(&name)),
-                                receipt,
-                            );
+                        if self.change(|db| db.trash_folder(id, false)).is_some() {
+                            self.notify_done(format!("Folder \u{201C}{}\u{201D} moved to Trash", short(&name)));
                         }
                     } else {
                         let subs = self.lib.descendants(id).len() - 1;
@@ -2386,7 +2542,14 @@ impl BookmarkApp {
                     self.confirm_dialog(ui, title, message, confirm, *target, alt.clone())
                 }
                 Dialog::Import(st) => self.import_dialog(ui, st),
-                Dialog::Backups(st) => self.backups_dialog(ui, st),
+                // Scrolls if the window is too low for all of it.
+                Dialog::Backups(st) => {
+                    ScrollArea::vertical()
+                        .id_salt("backups_dialog")
+                        .max_height((ui.ctx().content_rect().height() - 80.0).max(200.0))
+                        .show(ui, |ui| self.backups_dialog(ui, st))
+                        .inner
+                }
                 Dialog::Browser(st) => self.browser_dialog(ui, st),
                 Dialog::Updates => self.updates_dialog(ui),
                 Dialog::Settings => self.settings_dialog(ui),
@@ -2511,8 +2674,8 @@ impl BookmarkApp {
                     }
                 } else {
                     let color = self.lib.tags.len() % theme::TAG_COLOR_COUNT;
-                    let r = self.db.add_tag(&name, color);
-                    if let Some(id) = self.write(r) {
+                    if let Some(id) = self.change(|db| db.add_tag(&name, color)) {
+                        self.label_change(format!("New tag \u{201C}{}\u{201D}", short(&name)));
                         f.tag_ids.push(id);
                     }
                 }
@@ -2564,14 +2727,14 @@ impl BookmarkApp {
                 read_state,
                 tag_ids: f.tag_ids.clone(),
             };
-            let result = match f.id {
-                Some(id) => self.db.update_bookmark(id, &input).map(|_| id),
-                None => self.db.add_bookmark(&input),
-            };
-            if let Some(id) = self.write(result) {
+            let result = self.change(|db| match f.id {
+                Some(id) => db.update_bookmark(id, &input).map(|_| id),
+                None => db.add_bookmark(&input),
+            });
+            if let Some(id) = result {
                 self.selected = vec![id];
                 self.anchor = Some(id);
-                self.notify(if f.id.is_some() { "Bookmark saved" } else { "Bookmark added" });
+                self.notify_done(if f.id.is_some() { "Bookmark saved" } else { "Bookmark added" });
                 return true;
             }
         }
@@ -2618,11 +2781,16 @@ impl BookmarkApp {
                 *error = Some("Please enter a name.".into());
                 return false;
             }
-            let result = match id {
-                Some(id) => self.db.rename_folder(id, n).map(|_| id),
-                None => self.db.add_folder(parent, n),
-            };
-            if let Some(new_id) = self.write(result) {
+            let result = self.change(|db| match id {
+                Some(id) => db.rename_folder(id, n).map(|_| id),
+                None => db.add_folder(parent, n),
+            });
+            if let Some(new_id) = result {
+                self.label_change(format!(
+                    "{} \u{201C}{}\u{201D}",
+                    if id.is_some() { "Folder renamed to" } else { "New folder" },
+                    short(n)
+                ));
                 if id.is_none() {
                     self.view = View::Folder(new_id);
                     self.search.clear();
@@ -2700,11 +2868,13 @@ impl BookmarkApp {
                 *error = Some("A tag with this name already exists.".into());
                 return false;
             }
-            let result = match id {
-                Some(id) => self.db.update_tag(id, n, *color).map(|_| id),
-                None => self.db.add_tag(n, *color),
-            };
-            return self.write(result).is_some();
+            let saved = self.change(|db| match id {
+                Some(id) => db.update_tag(id, n, *color).map(|_| id),
+                None => db.add_tag(n, *color),
+            });
+            let what = if id.is_some() { "Tag changed to" } else { "New tag" };
+            self.label_change(format!("{what} \u{201C}{}\u{201D}", short(n)));
+            return saved.is_some();
         }
         false
     }
@@ -2766,12 +2936,15 @@ impl BookmarkApp {
                 *error = Some("Please enter a name.".into());
                 return false;
             }
-            let r = self.db.new_folder_with(parent, n, &ids);
-            if let Some(folder) = self.write(r) {
+            if let Some(folder) = self.change(|db| db.new_folder_with(parent, n, &ids)) {
                 if let Some(p) = parent {
                     self.expanded.insert(p);
                 }
-                self.notify(format!("Folder \u{201C}{}\u{201D} created with {}", short(n), count_label(ids.len())));
+                self.notify_done(format!(
+                    "Folder \u{201C}{}\u{201D} created with {}",
+                    short(n),
+                    count_label(ids.len())
+                ));
                 self.selected.clear();
                 self.view = View::Folder(folder);
                 self.search.clear();
@@ -2779,6 +2952,18 @@ impl BookmarkApp {
             }
         }
         false
+    }
+
+    /// Keeps one copy of each page (see `Db::merge_copies`).
+    fn merge_copies(&mut self, groups: &[(Id, Vec<Id>)]) {
+        if let Some(n) = self.change(|db| db.merge_copies(groups)) {
+            self.offline = self.db.offline_copies().unwrap_or_default();
+            self.notify_done(if n == 1 {
+                "1 extra copy moved to Trash".to_string()
+            } else {
+                format!("{n} extra copies moved to Trash")
+            });
+        }
     }
 
     /// A small label that follows the mouse while dragging.
@@ -2849,40 +3034,42 @@ impl BookmarkApp {
         match target {
             DeleteTarget::TrashFolder { id, keep_bookmarks } => {
                 let name = self.lib.folder(id).map(|f| f.name.clone()).unwrap_or_default();
-                let r = self.db.trash_folder(id, keep_bookmarks);
-                if let Some(receipt) = self.write(r) {
+                if let Some(trashed) = self.change(|db| db.trash_folder(id, keep_bookmarks)) {
                     let msg = if keep_bookmarks {
                         format!(
                             "Folder \u{201C}{}\u{201D} moved to Trash  ·  {} moved to Unsorted",
                             short(&name),
-                            count_label(receipt.moved.len())
+                            count_label(trashed.kept)
                         )
                     } else {
                         format!(
                             "Folder \u{201C}{}\u{201D} and {} moved to Trash",
                             short(&name),
-                            count_label(receipt.bookmarks)
+                            count_label(trashed.bookmarks)
                         )
                     };
-                    self.notify_undo(msg, receipt);
+                    self.notify_done(msg);
                 }
             }
             DeleteTarget::TrashUnsorted => {
-                let r = self.db.trash_unsorted();
-                if let Some(receipt) = self.write(r) {
-                    let msg = format!("{} moved to Trash", count_label(receipt.bookmarks));
-                    self.notify_undo(msg, receipt);
+                if let Some(trashed) = self.change(|db| db.trash_unsorted()) {
+                    let msg = format!("{} moved to Trash", count_label(trashed.bookmarks));
+                    self.notify_done(msg);
                 }
             }
+            DeleteTarget::Duplicates => {
+                let groups = self.lib.copies_to_merge();
+                self.merge_copies(&groups);
+            }
             DeleteTarget::Tag(id) => {
-                let r = self.db.delete_tag(id);
-                if self.write(r).is_some() {
-                    self.notify("Tag deleted");
+                if self.change(|db| db.delete_tag(id)).is_some() {
+                    self.notify_done("Tag deleted");
                 }
             }
             DeleteTarget::BookmarkForever(id) => {
                 let r = self.db.delete_bookmark_forever(id);
                 if self.write(r).is_some() {
+                    self.forget_undo();
                     self.notify("Deleted for good");
                 }
             }
@@ -2890,6 +3077,7 @@ impl BookmarkApp {
                 self.backup_before(crate::backups::Reason::BeforeDeletingForever);
                 let r = self.db.delete_folder_forever(id);
                 if self.write(r).is_some() {
+                    self.forget_undo();
                     self.notify("Deleted for good");
                 }
             }
@@ -2897,6 +3085,7 @@ impl BookmarkApp {
                 self.backup_before(crate::backups::Reason::BeforeDeletingForever);
                 let r = self.db.empty_trash();
                 if let Some(n) = self.write(r) {
+                    self.forget_undo();
                     self.notify(format!("Trash emptied  ·  {} deleted for good", count_label(n)));
                 }
             }
@@ -2917,7 +3106,7 @@ impl BookmarkApp {
         if t.started == 0.0 {
             t.started = now;
         }
-        let duration = if t.undo.is_some() {
+        let duration = if t.undo {
             8.0
         } else if t.error {
             6.0
@@ -2934,7 +3123,7 @@ impl BookmarkApp {
             (theme::p().inverse_text, theme::p().inverse_bg)
         };
         let message = t.message.clone();
-        let has_undo = t.undo.is_some();
+        let has_undo = t.undo;
 
         let mut undo_clicked = false;
         let area = egui::Area::new(egui::Id::unique("toast"))
@@ -2969,13 +3158,8 @@ impl BookmarkApp {
         if area.response.contains_pointer() {
             t.started = now - 1.0;
         }
-        let ctrl_z = has_undo && self.dialog.is_none() && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Z));
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
-        if undo_clicked || ctrl_z {
-            let receipt = self.toast.take().and_then(|t| t.undo)?;
-            return Some(Action::Undo(receipt));
-        }
-        None
+        undo_clicked.then_some(Action::Undo)
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
@@ -2997,6 +3181,12 @@ impl BookmarkApp {
             }
             if i.modifiers.command && i.key_pressed(Key::A) {
                 actions.push(Action::SelectAll);
+            }
+            if i.modifiers.command && i.key_pressed(Key::Z) {
+                actions.push(if i.modifiers.shift { Action::Redo } else { Action::Undo });
+            }
+            if i.modifiers.command && i.key_pressed(Key::Y) {
+                actions.push(Action::Redo);
             }
             if !i.modifiers.command && !i.modifiers.alt {
                 for (key, step) in [
@@ -3036,10 +3226,35 @@ impl eframe::App for BookmarkApp {
         self.update_backdrop(frame);
     }
 
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.window_place = keep_window_place(storage, self.window_place.take());
+    }
+
+    fn persist_egui_memory(&self) -> bool {
+        false // only the window's size and position are kept
+    }
+
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // Nothing behind the sidebar when the Windows backdrop has to show through it.
         if self.backdrop { [0.0; 4] } else { theme::p().app_bg.to_normalized_gamma_f32() }
     }
+}
+
+/// Where eframe keeps the window's size and position.
+const WINDOW_KEY: &str = "window";
+
+/// Called when eframe has just noted the window's place. Windows puts minimized windows at
+/// -32000, with no size: then the place from before is kept. Returns the place to remember.
+fn keep_window_place(storage: &mut dyn eframe::Storage, before: Option<String>) -> Option<String> {
+    let place = storage.get_string(WINDOW_KEY);
+    if !place.as_ref().is_some_and(|p| p.contains("-32000")) {
+        return place;
+    }
+    match &before {
+        Some(p) => storage.set_string(WINDOW_KEY, p.clone()),
+        None => storage.remove_string(WINDOW_KEY),
+    }
+    before
 }
 
 impl BookmarkApp {
@@ -3068,6 +3283,7 @@ impl BookmarkApp {
         self.poll_updates();
         self.poll_weekly_check(&ctx);
         self.poll_offline(&ctx);
+        self.poll_second_copy(&ctx);
 
         // Enough colour of its own to stay readable over any desktop.
         let see = if dark { 0.45 } else { 0.4 };

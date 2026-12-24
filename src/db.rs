@@ -33,7 +33,7 @@ impl ReadState {
             _ => ReadState::None,
         }
     }
-    fn to_i64(self) -> i64 {
+    pub(crate) fn to_i64(self) -> i64 {
         match self {
             ReadState::None => 0,
             ReadState::Unread => 1,
@@ -53,7 +53,7 @@ pub enum LinkStatus {
 }
 
 impl LinkStatus {
-    fn to_i64(self) -> i64 {
+    pub(crate) fn to_i64(self) -> i64 {
         match self {
             LinkStatus::Unchecked => 0,
             LinkStatus::Ok => 1,
@@ -79,7 +79,7 @@ impl LinkStatus {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Folder {
     pub id: Id,
     pub parent_id: Option<Id>,
@@ -88,7 +88,7 @@ pub struct Folder {
     pub deleted_at: Option<i64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bookmark {
     pub id: Id,
     pub folder_id: Option<Id>,
@@ -137,7 +137,7 @@ pub struct OfflineCopy {
     pub manual: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tag {
     pub id: Id,
     pub name: String,
@@ -278,6 +278,27 @@ impl Library {
         groups
     }
 
+    /// For cleaning up duplicates: in each group, the copy to keep and the others. Kept is one
+    /// that is in a folder, whose link isn't broken, and that was saved first.
+    pub fn copies_to_merge(&self) -> Vec<(Id, Vec<Id>)> {
+        self.duplicate_groups()
+            .into_values()
+            .filter_map(|ids| {
+                let copies = ids.iter().filter_map(|id| self.bookmark(*id));
+                let keep = copies
+                    .min_by_key(|b| (b.folder_id.is_none(), b.link_status == LinkStatus::Broken, b.added_at, b.id))?
+                    .id;
+                Some((keep, ids.into_iter().filter(|id| *id != keep).collect()))
+            })
+            .collect()
+    }
+
+    /// The other saved copies of this bookmark's page.
+    pub fn other_copies(&self, id: Id) -> Vec<Id> {
+        let Some(key) = self.bookmark(id).map(|b| url_key(&b.url)) else { return Vec::new() };
+        self.bookmarks.iter().filter(|b| b.id != id && url_key(&b.url) == key).map(|b| b.id).collect()
+    }
+
     /// Number of bookmarks in each folder, including nested subfolders.
     pub fn folder_counts(&self) -> HashMap<Id, usize> {
         let mut direct: HashMap<Id, usize> = HashMap::new();
@@ -294,20 +315,19 @@ impl Library {
 }
 
 pub struct Db {
-    conn: Connection,
+    pub(crate) conn: Connection,
     path: PathBuf,
     /// Last Trash batch id handed out, so two deletes never share one.
     last_batch: i64,
 }
 
-/// What a move to the Trash did, so it can be undone.
-#[derive(Clone, Debug)]
-pub struct TrashReceipt {
-    /// Everything moved to the Trash in one go shares this `deleted_at` value.
-    pub batch: i64,
+/// What a move to the Trash did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Trashed {
+    /// Bookmarks that went to the Trash.
     pub bookmarks: usize,
-    /// Bookmarks moved out of a deleted folder ("keep bookmarks"): (bookmark, original folder).
-    pub moved: Vec<(Id, Option<Id>)>,
+    /// Bookmarks moved out of a deleted folder ("keep bookmarks") to Unsorted.
+    pub kept: usize,
 }
 
 /// Fields the user can edit on a bookmark.
@@ -854,14 +874,14 @@ impl Db {
 
     // ---- trash ----------------------------------------------------------
 
-    fn next_batch(&mut self) -> i64 {
+    pub(crate) fn next_batch(&mut self) -> i64 {
         let t = now_ms().max(self.last_batch + 1);
         self.last_batch = t;
         t
     }
 
-    /// Moves bookmarks to the Trash together (one Undo puts them all back).
-    pub fn trash_bookmarks(&mut self, ids: &[Id]) -> rusqlite::Result<TrashReceipt> {
+    /// Moves bookmarks to the Trash together.
+    pub fn trash_bookmarks(&mut self, ids: &[Id]) -> rusqlite::Result<Trashed> {
         let batch = self.next_batch();
         let tx = self.conn.transaction()?;
         let mut n = 0;
@@ -872,12 +892,62 @@ impl Db {
             )?;
         }
         tx.commit()?;
-        Ok(TrashReceipt { batch, bookmarks: n, moved: Vec::new() })
+        Ok(Trashed { bookmarks: n, kept: 0 })
+    }
+
+    /// Cleans up duplicates: (copy to keep, other copies). The kept one gets the others' tags and
+    /// notes, and stays unread if any copy was; the others go to the Trash. Returns how many went.
+    pub fn merge_copies(&mut self, groups: &[(Id, Vec<Id>)]) -> rusqlite::Result<usize> {
+        let lib = self.load()?;
+        let batch = self.next_batch();
+        let tx = self.conn.transaction()?;
+        let mut n = 0;
+        for (keep, others) in groups {
+            let Some(kept) = lib.bookmark(*keep) else { continue };
+            let mut notes: Vec<&str> = vec![kept.notes.trim()];
+            let mut read_state = kept.read_state;
+            for other in others.iter().filter(|id| *id != keep).filter_map(|id| lib.bookmark(*id)) {
+                let note = other.notes.trim();
+                if !notes.iter().any(|n| n.contains(note)) {
+                    notes.push(note);
+                }
+                read_state = match (read_state, other.read_state) {
+                    (ReadState::Unread, _) | (_, ReadState::Unread) => ReadState::Unread,
+                    (ReadState::Read, _) | (_, ReadState::Read) => ReadState::Read,
+                    _ => ReadState::None,
+                };
+                for t in &other.tag_ids {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO bookmark_tags (bookmark_id, tag_id) VALUES (?1, ?2)",
+                        [*keep, *t],
+                    )?;
+                }
+                // An offline copy moves along, unless the kept bookmark has one.
+                tx.execute(
+                    "DELETE FROM offline WHERE bookmark_id = ?1 AND file IS NULL
+                         AND EXISTS (SELECT 1 FROM offline WHERE bookmark_id = ?2 AND file IS NOT NULL)",
+                    [*keep, other.id],
+                )?;
+                tx.execute(
+                    "UPDATE OR IGNORE offline SET bookmark_id = ?1, url = ?2 WHERE bookmark_id = ?3 AND file IS NOT NULL",
+                    params![keep, kept.url, other.id],
+                )?;
+                n += tx.execute("UPDATE bookmarks SET deleted_at = ?1 WHERE id = ?2", [batch, other.id])?;
+            }
+            notes.retain(|n| !n.is_empty());
+            // Only written if something was added, so the kept note stays exactly as it was typed.
+            if notes.len() > usize::from(!kept.notes.trim().is_empty()) {
+                tx.execute("UPDATE bookmarks SET notes = ?1 WHERE id = ?2", params![notes.join("\n\n"), keep])?;
+            }
+            tx.execute("UPDATE bookmarks SET read_state = ?1 WHERE id = ?2", [read_state.to_i64(), *keep])?;
+        }
+        tx.commit()?;
+        Ok(n)
     }
 
     /// Moves a folder and its subfolders to the Trash. Their bookmarks go to the Trash too,
     /// or, with `keep_bookmarks`, are moved to Unsorted.
-    pub fn trash_folder(&mut self, id: Id, keep_bookmarks: bool) -> rusqlite::Result<TrashReceipt> {
+    pub fn trash_folder(&mut self, id: Id, keep_bookmarks: bool) -> rusqlite::Result<Trashed> {
         let batch = self.next_batch();
         let tx = self.conn.transaction()?;
         tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS sub_ids (id INTEGER PRIMARY KEY); DELETE FROM sub_ids;")?;
@@ -889,15 +959,10 @@ impl Db {
              INSERT INTO sub_ids SELECT id FROM sub",
             [id],
         )?;
-        let mut moved = Vec::new();
+        let mut kept = 0;
         let mut count = 0;
         if keep_bookmarks {
-            let mut stmt = tx.prepare(
-                "SELECT id, folder_id FROM bookmarks WHERE deleted_at IS NULL AND folder_id IN (SELECT id FROM sub_ids)",
-            )?;
-            moved = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-            drop(stmt);
-            tx.execute(
+            kept = tx.execute(
                 "UPDATE bookmarks SET folder_id = NULL WHERE deleted_at IS NULL AND folder_id IN (SELECT id FROM sub_ids)",
                 [],
             )?;
@@ -910,27 +975,16 @@ impl Db {
         tx.execute("UPDATE folders SET deleted_at = ?1 WHERE id IN (SELECT id FROM sub_ids)", [batch])?;
         tx.execute("DELETE FROM sub_ids", [])?;
         tx.commit()?;
-        Ok(TrashReceipt { batch, bookmarks: count, moved })
+        Ok(Trashed { bookmarks: count, kept })
     }
 
     /// Moves every bookmark that isn't in a folder to the Trash.
-    pub fn trash_unsorted(&mut self) -> rusqlite::Result<TrashReceipt> {
+    pub fn trash_unsorted(&mut self) -> rusqlite::Result<Trashed> {
         let batch = self.next_batch();
         let n = self
             .conn
             .execute("UPDATE bookmarks SET deleted_at = ?1 WHERE folder_id IS NULL AND deleted_at IS NULL", [batch])?;
-        Ok(TrashReceipt { batch, bookmarks: n, moved: Vec::new() })
-    }
-
-    /// Puts back exactly what one move to the Trash did.
-    pub fn undo_trash(&mut self, receipt: &TrashReceipt) -> rusqlite::Result<()> {
-        let tx = self.conn.transaction()?;
-        tx.execute("UPDATE bookmarks SET deleted_at = NULL WHERE deleted_at = ?1", [receipt.batch])?;
-        tx.execute("UPDATE folders SET deleted_at = NULL WHERE deleted_at = ?1", [receipt.batch])?;
-        for (bookmark, folder) in &receipt.moved {
-            tx.execute("UPDATE bookmarks SET folder_id = ?1 WHERE id = ?2", params![folder, bookmark])?;
-        }
-        tx.commit()
+        Ok(Trashed { bookmarks: n, kept: 0 })
     }
 
     /// Takes a bookmark out of the Trash. If its folder is in the Trash, the folder (and the
@@ -1361,6 +1415,7 @@ pub fn normalize_url(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::undo::Change;
 
     fn temp_db(name: &str) -> Db {
         let path = std::env::temp_dir().join(format!("mobe-bookmarks-{name}-{}.db", std::process::id()));
@@ -1378,14 +1433,14 @@ mod tests {
         let gaming = lib.folders.iter().find(|f| f.name == "Gaming").unwrap().id;
         let unsorted_before = lib.bookmarks.iter().filter(|b| b.folder_id.is_none()).count();
 
-        let receipt = db.trash_folder(gaming, true).unwrap();
-        assert_eq!(receipt.moved.len(), 5);
+        let before = lib;
+        assert_eq!(db.trash_folder(gaming, true).unwrap(), Trashed { bookmarks: 0, kept: 5 });
         let lib = db.load().unwrap();
         assert!(lib.folders.iter().all(|f| f.name != "Gaming" && f.name != "Rust gamedev"));
         assert_eq!(lib.trash_top_folders().len(), 1, "only the top folder is listed");
         assert_eq!(lib.bookmarks.iter().filter(|b| b.folder_id.is_none()).count(), unsorted_before + 5);
 
-        db.undo_trash(&receipt).unwrap();
+        db.revert(&Change::between(&before, &lib)).unwrap();
         let lib = db.load().unwrap();
         assert_eq!(lib.folder_counts()[&gaming], 5, "bookmarks are back in their folders");
         assert!(lib.trash_folders.is_empty());
@@ -1450,6 +1505,63 @@ mod tests {
     }
 
     #[test]
+    fn cleaning_up_duplicates() {
+        let mut db = temp_db("copies");
+        let lib = db.load().unwrap();
+        let folder = lib.folders[0].id;
+        let (t1, t2) = (db.add_tag("Zz one", 0).unwrap(), db.add_tag("Zz two", 0).unwrap());
+        let mut add = |url: &str, folder_id, notes: &str, read_state, tag_ids| {
+            let b = BookmarkInput {
+                folder_id,
+                title: "T".into(),
+                url: url.into(),
+                notes: notes.into(),
+                read_state,
+                tag_ids,
+            };
+            db.add_bookmark(&b).unwrap()
+        };
+        let loose = add("http://www.dup.example/", None, "first", ReadState::Unread, vec![t1]);
+        let filed = add("https://dup.example", Some(folder), "second ", ReadState::None, vec![t2]);
+        let third = add("https://dup.example/?utm_source=x", None, "second", ReadState::Read, vec![]);
+        let single = add("https://single.example", None, "", ReadState::None, vec![]);
+        let copy = OfflineCopy {
+            url: "http://www.dup.example/".into(),
+            saved_at: 1,
+            file: Some("1-0000000a.html".into()),
+            error: None,
+            bytes: 1,
+            manual: true,
+        };
+        db.save_offline(loose, &copy).unwrap();
+
+        let before = db.load().unwrap();
+        let groups = before.copies_to_merge();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].0, filed, "the one in a folder is kept");
+        let mut others = before.other_copies(filed);
+        others.sort();
+        assert_eq!(others, [loose, third]);
+        assert_eq!(db.merge_copies(&groups).unwrap(), 2);
+        let after = db.load().unwrap();
+        let b = after.bookmark(filed).unwrap();
+        let mut tags = b.tag_ids.clone();
+        tags.sort();
+        assert_eq!(tags, [t1, t2]);
+        assert_eq!(b.notes, "second\n\nfirst");
+        assert_eq!((b.read_state, b.folder_id), (ReadState::Unread, Some(folder)));
+        assert_eq!(db.offline_copies().unwrap()[&filed].url, b.url, "the offline copy is kept");
+        assert!(after.bookmark(loose).is_none() && after.bookmark(third).is_none() && after.bookmark(single).is_some());
+        assert!(after.copies_to_merge().is_empty());
+
+        db.revert(&Change::between(&before, &after)).unwrap();
+        let lib = db.load().unwrap();
+        assert_eq!(lib.bookmark(filed).unwrap().notes, "second ");
+        assert_eq!(lib.bookmark(filed).unwrap().tag_ids, [t2]);
+        assert_eq!(lib.duplicate_groups().len(), 1);
+    }
+
+    #[test]
     fn upgrades_a_version_1_database() {
         let path = std::env::temp_dir().join(format!("mobe-bookmarks-v1-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -1505,9 +1617,10 @@ mod tests {
         assert_eq!(db.add_tag_to(&two, tag).unwrap(), 2);
         assert_eq!(db.add_tag_to(&two, tag).unwrap(), 0, "already tagged");
         db.set_read_state(&two, ReadState::Unread).unwrap();
-        let r = db.trash_bookmarks(&two).unwrap();
-        assert_eq!(r.bookmarks, 2);
-        db.undo_trash(&r).unwrap();
+        let before = db.load().unwrap();
+        assert_eq!(db.trash_bookmarks(&two).unwrap().bookmarks, 2);
+        let after = db.load().unwrap();
+        db.revert(&Change::between(&before, &after)).unwrap();
         db.move_bookmarks(&two, None).unwrap();
         let lib = db.load().unwrap();
         assert!(two.iter().all(|id| lib.bookmark(*id).unwrap().folder_id.is_none()));
