@@ -75,6 +75,8 @@ impl BookmarkApp {
             return;
         }
         self.db_version = version;
+        // Something else changed: doing undone things again could now mix with it.
+        self.redo.clear();
         self.reload();
         let latest = self.db.setting(bridge::LAST_SAVED_SETTING);
         if latest.is_some() && latest != self.browser_seen {
@@ -190,6 +192,8 @@ impl BookmarkApp {
                 for line in [
                     "\u{2022} Click the MoBe Bookmarks button in the toolbar, or press Alt+Shift+B. \
                      A \u{2713} on it means the page is saved: click it to edit or remove it.",
+                    "\u{2022} Search your bookmarks at the top of that window, or press Alt+Shift+F. In the address \
+                     bar: type mobe, a space, and what you\u{2019}re looking for.",
                     "\u{2022} Right-click a page or a link to save it to Unsorted or to your reading list.",
                     "\u{2022} Save all tabs, at the bottom of the same window, puts them in a new folder.",
                     "\u{2022} In Opera, pin the button: click the cube in the toolbar, then the pin.",

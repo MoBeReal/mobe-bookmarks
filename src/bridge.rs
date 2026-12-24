@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
+use base64::Engine;
 use eframe::egui::Color32;
 use serde_json::{Value, json};
 
@@ -74,6 +75,7 @@ pub fn handle(db: &mut Db, request: &Value) -> Value {
         "trash" => trash(db, request),
         "tabs_info" => tabs_info(db, request),
         "save_tabs" => save_tabs(db, request),
+        "search" => search(db, request),
         _ => Err(format!("Unknown request \u{201C}{cmd}\u{201D}")),
     };
     result.unwrap_or_else(error)
@@ -344,6 +346,50 @@ fn save_tabs(db: &mut Db, request: &Value) -> Answer {
     Ok(json!({ "ok": true, "saved": pages.len(), "folder": folder }))
 }
 
+/// Searches the bookmarks, as the app's search box does. Pages with the words in their title
+/// come first, then the newest.
+fn search(db: &Db, request: &Value) -> Answer {
+    let query = str_field(request, "query");
+    let limit = request.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 50) as usize;
+    let lib = db.load().map_err(db_err)?;
+    if query.is_empty() {
+        return Ok(json!({ "ok": true, "total": 0, "results": [] }));
+    }
+    let mut found: Vec<&db::Bookmark> =
+        crate::search::run(&lib, query).into_iter().filter(|b| db::is_supported_url(&b.url)).collect();
+    let words: Vec<String> = crate::search::fold(query).split_whitespace().map(str::to_string).collect();
+    found.sort_by_cached_key(|b| {
+        let title = crate::search::fold(&b.title);
+        (!words.iter().all(|w| title.contains(w)), std::cmp::Reverse((b.added_at, b.id)))
+    });
+    let total = found.len();
+    found.truncate(limit);
+    let icons = if request.get("icons").and_then(Value::as_bool).unwrap_or(false) {
+        db.favicons().unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let results: Vec<Value> = found
+        .iter()
+        .map(|b| {
+            // The browser takes answers of up to 1 MB: very large icons are left out.
+            let icon = icons.get(&b.domain()).and_then(Option::as_ref).filter(|png| png.len() < 12_000).map(|png| {
+                format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))
+            });
+            json!({
+                "title": b.title.chars().take(300).collect::<String>(),
+                "url": b.url,
+                "site": b.domain(),
+                "folder": folder_name(&lib, b.folder_id),
+                "tags": b.tag_ids.iter().filter_map(|t| lib.tag(*t)).map(|t| t.name.as_str()).take(10).collect::<Vec<_>>(),
+                "broken": b.link_status == db::LinkStatus::Broken,
+                "icon": icon,
+            })
+        })
+        .collect();
+    Ok(json!({ "ok": true, "total": total, "results": results }))
+}
+
 /// Downloads the start of a page to read its title. None if that fails or takes too long.
 pub fn page_title(url: &str) -> Option<String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -482,6 +528,35 @@ mod tests {
         assert!(pages.iter().all(|b| b.read_state == ReadState::Unread));
         assert_eq!(handle(&mut db, &json!({"cmd": "save_tabs", "folder": "X", "tabs": []}))["ok"], false);
         assert_eq!(handle(&mut db, &json!({"cmd": "save_tabs", "folder": "", "tabs": []}))["ok"], false);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn searching() {
+        let (mut db, path) = temp_db("search");
+        for (url, title) in [
+            ("https://a.example/zebra", "Stripes"),
+            ("https://b.example/", "Zebra facts"),
+            ("https://c.example/", "More z\u{e9}bra facts"),
+        ] {
+            handle(&mut db, &json!({"cmd": "quick_save", "url": url, "title": title}));
+        }
+        db.save_favicons(&[("b.example".into(), Some(vec![1, 2, 3]))]).unwrap();
+        let mut titles = |query: &str, limit: u64| -> (u64, Vec<String>) {
+            let a = handle(&mut db, &json!({"cmd": "search", "query": query, "limit": limit, "icons": true}));
+            assert_eq!(a["ok"], true);
+            let results = a["results"].as_array().unwrap();
+            for r in results {
+                assert_eq!(r["icon"].is_string(), r["site"] == "b.example");
+                assert_eq!(r["folder"], "Unsorted");
+            }
+            (a["total"].as_u64().unwrap(), results.iter().map(|r| r["title"].as_str().unwrap().to_string()).collect())
+        };
+        assert_eq!(titles("zebra", 20).1, ["More z\u{e9}bra facts", "Zebra facts", "Stripes"], "titles first");
+        assert_eq!(titles("zebra", 1), (3, vec!["More z\u{e9}bra facts".to_string()]));
+        assert_eq!(titles("zebra site:b.example", 20).1, ["Zebra facts"]);
+        assert_eq!(titles("  ", 20), (0, vec![]));
         drop(db);
         let _ = std::fs::remove_file(path);
     }

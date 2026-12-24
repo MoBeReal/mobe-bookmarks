@@ -16,6 +16,7 @@ pub mod search;
 pub mod sessions;
 pub mod suggest;
 pub mod theme;
+pub mod undo;
 pub mod updates;
 pub mod wayback;
 pub mod widgets;

@@ -372,3 +372,110 @@ fn draws_everything() {
         }
     }
 }
+
+#[test]
+fn undo_and_redo() {
+    let mut b = Bench::new("undo", 40);
+    let ctx = b.ctx.clone();
+    let folder = |b: &Bench, id: Id| b.app.lib.bookmark(id).unwrap().folder_id;
+    let (first, second) = (folder(&b, 1), folder(&b, 2));
+    b.app.apply(&ctx, Action::Move(vec![1, 2], Some(9)));
+    assert!(b.app.toast.as_ref().unwrap().undo);
+    b.app.apply(&ctx, Action::SetReadState(vec![1], ReadState::Unread));
+    b.app.apply(&ctx, Action::Reorder { target: 9, after: false, ids: vec![1] });
+    b.frame(vec![]);
+    assert_eq!(b.app.undo.len(), 3);
+    assert!(!b.app.toast.as_ref().unwrap().undo, "an older message can't undo a newer change");
+    b.key(Key::Z, Modifiers::COMMAND);
+    b.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(b.app.lib.bookmark(1).unwrap().read_state, ReadState::None);
+    assert_eq!(folder(&b, 1), Some(9));
+    b.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!((folder(&b, 1), folder(&b, 2)), (first, second));
+    b.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(b.app.toast.as_ref().unwrap().message, "Nothing to undo");
+    b.key(Key::Y, Modifiers::COMMAND);
+    assert_eq!((folder(&b, 1), folder(&b, 2)), (Some(9), Some(9)));
+    b.key(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT);
+    assert_eq!(b.app.lib.bookmark(1).unwrap().read_state, ReadState::Unread);
+    b.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(b.app.lib.bookmark(1).unwrap().read_state, ReadState::None);
+    assert!(b.app.toast.as_ref().unwrap().message.starts_with("Undone: Added to reading list"));
+
+    // While typing, Ctrl+Z belongs to the text.
+    b.app.focus_search = true;
+    b.frame(vec![]);
+    b.frame(vec![]);
+    let steps = b.app.undo.len();
+    b.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(b.app.undo.len(), steps);
+
+    // A save from the browser isn't part of what gets undone.
+    let (mut other, _) = Db::open(&b.path).unwrap();
+    crate::bridge::handle(
+        &mut other,
+        &serde_json::json!({"cmd": "quick_save", "url": "https://new.example/", "title": "New"}),
+    );
+    b.app.apply(&ctx, Action::TrashMany(vec![5]));
+    b.app.apply(&ctx, Action::Undo);
+    assert!(b.app.lib.bookmark(5).is_some());
+    assert!(b.app.lib.bookmarks.iter().any(|x| x.title == "New"));
+    b.app.apply(&ctx, Action::TagMany(vec![1], 999));
+    assert!(b.app.dialog.is_none());
+}
+
+#[test]
+fn cleaning_up_duplicates_from_the_list() {
+    let mut b = Bench::new("clean", 10);
+    let ctx = b.ctx.clone();
+    let conn = rusqlite::Connection::open(&b.path).unwrap();
+    conn.execute("UPDATE bookmarks SET url = 'https://same.example/' WHERE id IN (1, 2, 3)", []).unwrap();
+    conn.execute("UPDATE bookmarks SET url = 'https://twice.example/' WHERE id IN (4, 5)", []).unwrap();
+    drop(conn);
+    b.app.reload();
+    b.app.apply(&ctx, Action::Show(View::Duplicates));
+    b.frame(vec![]);
+    assert_eq!(b.app.visible_ids().len(), 5);
+    b.app.apply(&ctx, Action::KeepOnly(2));
+    assert!(b.app.lib.bookmark(2).is_some() && b.app.lib.bookmark(1).is_none() && b.app.lib.bookmark(3).is_none());
+    b.app.apply(&ctx, Action::AskCleanDuplicates);
+    b.frame(vec![]);
+    b.frame(vec![]);
+    let Some(Dialog::Confirm { target: DeleteTarget::Duplicates, message, .. }) = &b.app.dialog else { panic!() };
+    assert!(message.starts_with("1 page is saved more than once"), "{message}");
+    b.app.dialog = None;
+    let groups = b.app.lib.copies_to_merge();
+    b.app.merge_copies(&groups);
+    assert_eq!((b.app.lib.bookmarks.len(), b.app.extra_copies), (7, 0));
+    b.key(Key::Z, Modifiers::COMMAND);
+    b.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!((b.app.lib.bookmarks.len(), b.app.extra_copies), (10, 3));
+}
+
+#[test]
+fn minimized_windows_keep_their_place() {
+    #[derive(Default)]
+    struct Store(HashMap<String, String>);
+    impl eframe::Storage for Store {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.into(), value);
+        }
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+        fn flush(&mut self) {}
+    }
+    let mut store = Store::default();
+    let minimized = "(normal_geometry:(outer_position_pixels:Some((x:-32000.0,y:-32000.0))))";
+    store.0.insert(WINDOW_KEY.into(), minimized.into());
+    assert_eq!(keep_window_place(&mut store, None), None);
+    assert!(store.0.is_empty(), "never opens off the screen");
+    store.0.insert(WINDOW_KEY.into(), "good".into());
+    let place = keep_window_place(&mut store, None);
+    store.0.insert(WINDOW_KEY.into(), minimized.into());
+    assert_eq!(keep_window_place(&mut store, place).as_deref(), Some("good"));
+    assert_eq!(store.0[WINDOW_KEY], "good");
+}

@@ -6,6 +6,16 @@
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
+  <!-- Search the bookmarks: always at the top -->
+  <div id="search-bar" class="search-bar">
+    <input id="search" class="field" type="search" spellcheck="false" autocomplete="off"
+           placeholder="Search your bookmarks" aria-label="Search your bookmarks" aria-controls="results">
+  </div>
+  <section id="results-view" class="results-view" hidden>
+    <div id="results" class="results" role="listbox" aria-label="Bookmarks found"></div>
+    <div id="results-note" class="results-note"></div>
+  </section>
+
   <!-- Shown while asking the app -->
   <section id="loading" class="state"><div class="spinner"></div></section>
 

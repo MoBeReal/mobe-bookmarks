@@ -35,6 +35,8 @@ function problem(title, text, { setup = false, detail = "" } = {}) {
   $("setup-steps").hidden = !setup;
   $("problem-detail").textContent = detail;
   show("problem");
+  // On a page that can't be saved, searching is what is left to do.
+  if (!setup) searchBox.focus();
 }
 
 async function start() {
@@ -110,6 +112,8 @@ function fill() {
   $("read-later").checked = Boolean(existing && existing.read_later);
 
   show("form");
+  // Not while searching, or when this window was opened to search.
+  if (searchFirst || searchBox.value) return;
   const title = $("title");
   title.focus();
   title.setSelectionRange(title.value.length, title.value.length);
@@ -345,7 +349,8 @@ $("remove").addEventListener("click", async () => {
 $("cancel").addEventListener("click", () => window.close());
 
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+  // In the search box, Ctrl+Enter opens the result in the background instead.
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && e.target !== searchBox) {
     const form = [$("form"), $("tabs-form")].find((f) => !f.hidden);
     if (form) {
       e.preventDefault();
@@ -498,5 +503,183 @@ $("tabs-form").addEventListener("submit", async (e) => {
   }
   showDone(answer.saved === 1 ? "Saved 1 tab" : `Saved ${answer.saved} tabs`, `In ${answer.folder}`);
 });
+
+// ---- searching the bookmarks ---------------------------------------------------------
+
+const searchBox = $("search");
+let searchFirst = false; // opened with the search shortcut
+let found = []; // results shown
+let activeResult = 0;
+let searchTimer = 0;
+let shownFor = ""; // what the results shown are for
+let searchCount = 0; // so a slow answer never replaces a newer one
+
+/** One helper for all searches while this window is open, rather than starting it for each letter. */
+let helper = null;
+let waiting = []; // answers come in the order of the questions
+
+function askHelper(message) {
+  return new Promise((resolve) => {
+    if (!helper) {
+      try {
+        helper = chrome.runtime.connectNative(HOST);
+      } catch (e) {
+        resolve({ ok: false, error: String(e), notConnected: true });
+        return;
+      }
+      const port = helper;
+      port.onMessage.addListener((answer) => waiting.shift()?.(answer));
+      port.onDisconnect.addListener(() => {
+        const error = chrome.runtime.lastError?.message || "The helper stopped.";
+        if (helper === port) helper = null;
+        for (const w of waiting.splice(0)) w({ ok: false, error, notConnected: true });
+      });
+    }
+    waiting.push(resolve);
+    helper.postMessage(message);
+  });
+}
+
+function showResults(on) {
+  document.body.classList.toggle("searching", on);
+  $("results-view").hidden = !on;
+}
+
+async function search() {
+  const query = searchBox.value.trim();
+  const mine = ++searchCount;
+  if (!query) {
+    found = [];
+    shownFor = "";
+    showResults(false);
+    return;
+  }
+  const answer = await askHelper({ cmd: "search", query, limit: 20, icons: true });
+  if (mine !== searchCount) return;
+  shownFor = query;
+  const note = $("results-note");
+  note.classList.toggle("error-text", !answer.ok);
+  found = answer.ok ? answer.results : [];
+  activeResult = 0;
+  $("results").replaceChildren(...found.map(resultRow));
+  if (!answer.ok) {
+    note.textContent = answer.notConnected
+      ? "MoBe Bookmarks isn\u2019t connected. In the app, open Browser extension\u2026 and press Connect browsers."
+      : /^Unknown request/.test(answer.error)
+        ? "Open the MoBe Bookmarks app once, so it can update its helper, then try again."
+        : answer.error;
+  } else if (!found.length) {
+    note.textContent = "No bookmarks found.";
+  } else {
+    const more = answer.total > found.length ? `First ${found.length} of ${answer.total}. ` : "";
+    note.textContent = `${more}Enter opens it, Ctrl+Enter in the background.`;
+  }
+  showResults(true);
+  markActive();
+}
+
+function resultRow(b, i) {
+  const row = document.createElement("a");
+  row.className = "result";
+  row.href = b.url;
+  row.title = b.url;
+  row.tabIndex = -1;
+  row.id = `result-${i}`;
+  row.setAttribute("role", "option");
+  let icon;
+  if (b.icon) {
+    icon = document.createElement("img");
+    icon.alt = "";
+    icon.src = b.icon;
+  } else {
+    icon = document.createElement("span");
+    icon.className = "letter";
+    icon.textContent = (b.site || "?")[0].toUpperCase();
+  }
+  const text = document.createElement("div");
+  text.className = "result-text";
+  const title = document.createElement("div");
+  title.className = "result-title";
+  title.textContent = b.title || b.url;
+  const where = document.createElement("div");
+  where.className = "result-where";
+  where.textContent = [b.site, b.folder, ...b.tags.map((t) => `#${t}`)].filter(Boolean).join("  \u00b7  ");
+  text.append(title, where);
+  row.append(icon, text);
+  if (b.broken) {
+    const pill = document.createElement("span");
+    pill.className = "broken";
+    pill.textContent = "Broken";
+    row.append(pill);
+  }
+  row.addEventListener("mousemove", () => {
+    if (activeResult !== i) {
+      activeResult = i;
+      markActive(false);
+    }
+  });
+  const open = (e) => {
+    e.preventDefault();
+    openResult(b, e.ctrlKey || e.metaKey || e.button === 1);
+  };
+  row.addEventListener("click", open);
+  row.addEventListener("auxclick", (e) => e.button === 1 && open(e));
+  return row;
+}
+
+function markActive(scroll = true) {
+  [...$("results").children].forEach((row, i) => {
+    row.classList.toggle("active", i === activeResult);
+    row.setAttribute("aria-selected", String(i === activeResult));
+    if (scroll && i === activeResult) row.scrollIntoView({ block: "nearest" });
+  });
+  if (found.length) searchBox.setAttribute("aria-activedescendant", `result-${activeResult}`);
+  else searchBox.removeAttribute("aria-activedescendant");
+}
+
+/** Opens a bookmark in a new tab next to this one. In the background, this window stays open. */
+async function openResult(b, background) {
+  try {
+    await chrome.tabs.create({ url: b.url, active: !background, ...(tab ? { index: tab.index + 1, windowId: tab.windowId } : {}) });
+    if (!background) window.close();
+  } catch (e) {
+    $("results-note").classList.add("error-text");
+    $("results-note").textContent = `The browser can\u2019t open this: ${e.message || e}`;
+  }
+}
+
+searchBox.addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(search, searchBox.value.trim() ? 120 : 0);
+});
+searchBox.addEventListener("keydown", async (e) => {
+  if ((e.key === "ArrowDown" || e.key === "ArrowUp") && found.length) {
+    e.preventDefault();
+    activeResult = (activeResult + (e.key === "ArrowDown" ? 1 : -1) + found.length) % found.length;
+    markActive();
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    const background = e.ctrlKey || e.metaKey;
+    // Typed quickly: the results shown may still be for fewer letters.
+    clearTimeout(searchTimer);
+    if (shownFor !== searchBox.value.trim()) await search();
+    if (found[activeResult]) openResult(found[activeResult], background);
+  } else if (e.key === "Escape" && searchBox.value) {
+    // The first Escape goes back to the page, the next one closes the window.
+    e.preventDefault();
+    searchBox.value = "";
+    search();
+  }
+});
+
+chrome.runtime.sendMessage({ type: "opened" }).then(
+  (answer) => {
+    if (answer && answer.search) {
+      searchFirst = true;
+      searchBox.focus();
+    }
+  },
+  () => {}
+);
 
 start();

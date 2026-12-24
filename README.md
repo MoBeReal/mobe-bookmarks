@@ -14,6 +14,26 @@ signed); choose **More info → Run anyway**.
 
 To build it yourself instead, see [Build and run](#build-and-run).
 
+## Version 0.12: safer, and easier to put right
+
+- **Undo for more than the Trash.** **Ctrl+Z** now also undoes moving, tagging, reordering, editing,
+  renaming, the reading list, imports, tag deletes and address changes, up to 100 steps back.
+  **Ctrl+Y** does them again. What an undone change had added goes to the Trash. Steps are forgotten
+  when the app closes, when something is deleted for good, and when a backup is restored.
+- **Safer backups.** The last 30 daily backups are now kept apart from the others (the last 20 made
+  before imports, before emptying the Trash, or by you), so a big clean-up can't push them out.
+  In **Export & backups…** you can also choose a folder for a **second copy** of each backup: on
+  another drive, or one that syncs such as OneDrive. If the drive isn't there, the app says so and
+  catches up the next time it can. Backups that are only in the second folder can be restored too.
+- **Search from the browser.** The extension's window has a search box at the top, with the same
+  words and filters as the app. **Alt+Shift+F** opens it ready to type; Enter opens the bookmark,
+  Ctrl+Enter opens it in the background. Or in the address bar: type `mobe`, a space, and what
+  you're looking for.
+- **Clean up duplicates.** In **Duplicates**, *Clean up…* keeps one copy of each page, with the tags
+  and notes of all its copies, and moves the rest to the Trash. To choose which copy stays,
+  right-click it and pick *Keep only this copy*.
+- **The window opens where you left it**, with the same size.
+
 ## Version 0.11: links that look after themselves
 
 - **Weekly link check.** Once a week, while the app is open, links are checked quietly in the
@@ -276,8 +296,8 @@ can be downloaded from the run's page for 30 days. To publish a release:
 3. Tag the version and push the tag:
 
    ```
-   git tag v0.11.0
-   git push origin v0.11.0
+   git tag v0.12.0
+   git push origin v0.12.0
    ```
 
 GitHub then builds both programs and publishes a release named after the tag, with the zip
@@ -291,7 +311,8 @@ One SQLite file:
 - Windows: `%APPDATA%\MoBe Bookmarks\bookmarks.db`
 - Linux: `~/.local/share/MoBe Bookmarks/bookmarks.db`
 
-**Export & backups… → Open data folder** opens it. To back up your bookmarks, copy that file
+**Export & backups… → Open data folder** opens it. The window's size and position are in `window.ron`,
+next to it. To back up your bookmarks, copy that file
 while the app is closed. To use a different file, set the `MOBE_BOOKMARKS_DB` environment variable.
 
 ## Keyboard shortcuts
@@ -307,7 +328,8 @@ while the app is closed. To use a different file, set the `MOBE_BOOKMARKS_DB` en
 | Up, Down, Page Up, Page Down, Home, End | Move in the list (with Shift: select on the way) |
 | Down, in the search box | Go to the results |
 | Ctrl+A | Select all bookmarks in the list |
-| Ctrl+Z | Undo the last move to the Trash |
+| Ctrl+Z | Undo the last change |
+| Ctrl+Y, Ctrl+Shift+Z | Do an undone change again |
 | Ctrl+Enter | Save in the bookmark dialog |
 
 Double-click a bookmark to open it. Right-click bookmarks, folders and tags for more options.
@@ -319,6 +341,7 @@ Double-click a bookmark to open it. Right-click bookmarks, folders and tags for 
 - `src/bridge.rs`: the helper's requests (look up, save, edit, remove a page)
 - `src/search.rs`: the search box's words and filters
 - `src/suggest.rs`: tag suggestions
+- `src/undo.rs`: undo and redo
 - `src/wayback.rs`, `src/app/rescue_ui.rs`: finding copies of dead pages in the Wayback Machine
 - `src/offline.rs`, `src/app/offline_ui.rs`: offline copies of pages
 - `src/glass.rs`, `src/app/settings_ui.rs`: glass effects, and the Settings dialog

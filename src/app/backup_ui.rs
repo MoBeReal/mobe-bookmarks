@@ -30,7 +30,7 @@ impl BackupsState {
             html: true,
             folder,
             only_folder: false,
-            list: backups::list(app.db.path()),
+            list: backups::list_both(app.db.path(), backups::second_folder(&app.db).as_deref()),
             confirm_restore: None,
             message: None,
         }
@@ -46,6 +46,31 @@ pub(super) fn size(bytes: u64) -> String {
 }
 
 impl BookmarkApp {
+    /// Chooses where the second copy of the backups goes (None: nowhere).
+    pub(super) fn set_second_folder(&mut self, dir: Option<&std::path::Path>) -> Result<(), String> {
+        if let Some(dir) = dir {
+            backups::check_second(self.db.path(), dir)?;
+        }
+        let text = dir.map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+        self.db.set_setting(backups::SECOND_FOLDER, &text).map_err(|e| format!("Could not save the setting: {e}"))?;
+        self.second_copy.last = None;
+        self.second_copy.start(&self.db);
+        Ok(())
+    }
+
+    /// Says so when the backups could not be copied to the second folder.
+    pub(super) fn poll_second_copy(&mut self, ctx: &egui::Context) {
+        // With the dialog open, it is shown there.
+        if let Some(Err(e)) = self.second_copy.poll()
+            && !matches!(self.dialog, Some(super::Dialog::Backups(_)))
+        {
+            self.notify_error(format!("Your backups could not be copied to the second folder: {e}"));
+        }
+        if self.second_copy.busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        }
+    }
+
     /// Returns true when the dialog should close.
     pub(super) fn backups_dialog(&mut self, ui: &mut Ui, st: &mut BackupsState) -> bool {
         ui.set_width(540.0);
@@ -110,8 +135,8 @@ impl BookmarkApp {
         ui.label(RichText::new("Backups").font(theme::semibold(14.0)).color(c.text));
         ui.label(
             RichText::new(
-                "A copy of all your bookmarks is saved automatically once a day, before each import and \
-                 before anything is deleted for good. The 30 most recent are kept.",
+                "A copy of all your bookmarks is saved automatically once a day, before each import, and \
+                 before the Trash is emptied. The last 30 daily ones are kept, and the last 20 others.",
             )
             .size(13.0)
             .color(c.text_2),
@@ -121,7 +146,7 @@ impl BookmarkApp {
         if st.list.is_empty() {
             ui.label(RichText::new("No backups yet.").size(13.0).color(c.text_3));
         } else {
-            let list_h = (ui.ctx().content_rect().height() - 500.0).clamp(64.0, 240.0);
+            let list_h = (ui.ctx().content_rect().height() - 630.0).clamp(64.0, 240.0);
             ScrollArea::vertical().id_salt("backups").max_height(list_h).show(ui, |ui| {
                 for (i, b) in st.list.iter().enumerate() {
                     ui.horizontal(|ui| {
@@ -129,7 +154,14 @@ impl BookmarkApp {
                             RichText::new(b.created.format("%b %-d, %Y  %H:%M").to_string()).size(13.5).color(c.text),
                         );
                         ui.label(
-                            RichText::new(format!("·  {}  ·  {}", b.reason, size(b.bytes))).size(13.0).color(c.text_2),
+                            RichText::new(format!(
+                                "·  {}  ·  {}{}",
+                                b.reason,
+                                size(b.bytes),
+                                if b.second { "  ·  in the second folder" } else { "" }
+                            ))
+                            .size(13.0)
+                            .color(c.text_2),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add_space(6.0);
@@ -177,7 +209,8 @@ impl BookmarkApp {
                     Ok(_) => ("Backup made".into(), false),
                     Err(e) => (e, true),
                 });
-                st.list = backups::list(self.db.path());
+                self.second_copy.start(&self.db);
+                st.list = backups::list_both(self.db.path(), backups::second_folder(&self.db).as_deref());
             }
             if widgets::ghost_button(ui, "Open backups folder").clicked() {
                 let dir = backups::folder(self.db.path());
@@ -193,6 +226,66 @@ impl BookmarkApp {
             }
         });
 
+        // ---- Second folder -----------------------------------------------------
+        ui.add_space(12.0);
+        ui.label(RichText::new("Second copy").font(theme::semibold(14.0)).color(c.text));
+        let second = backups::second_folder(&self.db);
+        let mut chosen: Option<Option<std::path::PathBuf>> = None;
+        match &second {
+            None => {
+                ui.label(
+                    RichText::new(
+                        "Backups are on the same drive as your bookmarks. Choose a folder on another drive, or one \
+                         that syncs such as OneDrive, to keep a copy of each backup there too.",
+                    )
+                    .size(13.0)
+                    .color(c.text_2),
+                );
+            }
+            Some(dir) => {
+                let path = dir.display().to_string();
+                let shown = widgets::truncated(ui, &path, eframe::egui::FontId::proportional(13.0), c.text, 520.0);
+                ui.label(shown).on_hover_text(&path);
+                let (text, color) = match (&self.second_copy.last, self.second_copy.busy()) {
+                    (_, true) => ("Copying…".to_string(), c.text_3),
+                    (Some(Err(e)), _) => (format!("The backups could not be copied: {e}"), c.danger),
+                    (Some(Ok(_)), _) => ("\u{2713} Has a copy of each backup".to_string(), c.success),
+                    (None, _) => (String::new(), c.text_3),
+                };
+                ui.label(RichText::new(text).size(12.5).color(color));
+            }
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let label = if second.is_some() { "Change folder…" } else { "Choose folder…" };
+            if widgets::ghost_button(ui, label).clicked() {
+                let mut dialog = rfd::FileDialog::new().set_title("Folder for a second copy of the backups");
+                if let Some(dir) = second.as_ref().filter(|d| d.is_dir()) {
+                    dialog = dialog.set_directory(dir);
+                }
+                chosen = dialog.pick_folder().map(Some);
+            }
+            if second.is_some() {
+                if matches!(self.second_copy.last, Some(Err(_)))
+                    && !self.second_copy.busy()
+                    && widgets::ghost_button(ui, "Try again").clicked()
+                {
+                    self.second_copy.start(&self.db);
+                }
+                if widgets::ghost_button(ui, "Stop copying")
+                    .on_hover_text("The copies already there are left alone")
+                    .clicked()
+                {
+                    chosen = Some(None);
+                }
+            }
+        });
+        if let Some(folder) = chosen {
+            st.message = self.set_second_folder(folder.as_deref()).err().map(|e| (e, true));
+            st.confirm_restore = None;
+            st.list = backups::list_both(self.db.path(), backups::second_folder(&self.db).as_deref());
+        }
+
         if let Some(i) = restore {
             let backup = st.list[i].clone();
             if let Err(e) = backups::make(&self.db, Reason::BeforeRestore) {
@@ -200,6 +293,11 @@ impl BookmarkApp {
             } else {
                 let r = self.db.restore_from(&backup.path);
                 if self.write(r).is_some() {
+                    self.forget_undo();
+                    // The backup may be from before the second folder was chosen.
+                    let folder = second.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+                    let _ = self.db.set_setting(backups::SECOND_FOLDER, &folder);
+                    self.second_copy.start(&self.db);
                     crate::glass::started(&self.db);
                     self.load_new_broken();
                     self.tidy_offline();
@@ -216,7 +314,7 @@ impl BookmarkApp {
                 }
             }
             st.confirm_restore = None;
-            st.list = backups::list(self.db.path());
+            st.list = backups::list_both(self.db.path(), backups::second_folder(&self.db).as_deref());
         }
 
         if let Some((msg, error)) = &st.message {

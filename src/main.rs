@@ -52,6 +52,8 @@ fn options() -> eframe::NativeOptions {
             .with_title(APP_NAME)
             .with_inner_size([1120.0, 720.0])
             .with_min_inner_size([780.0, 480.0]),
+        // The window's size and position are remembered here, next to the bookmarks.
+        persistence_path: database_path().ok().map(|p| p.with_file_name("window.ron")),
         ..Default::default()
     }
 }
