@@ -1,6 +1,6 @@
 [package]
 name = "mobe-bookmarks"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A bookmark manager with folders, tags and a reading list, written in Rust with egui."
@@ -41,16 +41,3 @@ path = "src/host/main.rs"
 opt-level = 3
 lto = "thin"
 strip = true
-
-# Glass effects (the Mica backdrop of Windows 11).
-[target."cfg(windows)".dependencies]
-raw-window-handle = "0.6"
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Dwm",
-    "Win32_Graphics_Gdi",
-    "Win32_System_Registry",
-    "Win32_UI_Controls",
-    "Win32_UI_WindowsAndMessaging",
-] }
-windows-version = "0.101.0"

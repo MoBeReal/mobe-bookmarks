@@ -146,6 +146,9 @@ impl BookmarkApp {
         if ui.button("Open…").clicked() {
             actions.push(Action::EditBookmark(b.id));
         }
+        if b.source().is_some() && ui.button("Open the page it\u{2019}s from").clicked() {
+            actions.push(Action::OpenSource(b.id));
+        }
         if ui.button("Copy text").clicked() {
             actions.push(Action::CopyLink(b.id));
         }

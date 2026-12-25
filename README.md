@@ -14,6 +14,19 @@ signed); choose **More info → Run anyway**.
 
 To build it yourself instead, see [Build and run](#build-and-run).
 
+## Version 0.15: notes and quotes from the browser
+
+- **Save selected text.** Select something on a page, then right-click → *Save selected text to MoBe
+  Bookmarks…*, or press **Alt+Shift+Q**. It becomes a note with the quote, your own words if you add
+  any, and the page's title and address. In the app, the arrow on that note opens the page again.
+- **Write a note from the browser.** The same shortcut with nothing selected, or **Note** at the top of
+  the extension's window. A note you're writing is kept if the window closes before you save it.
+- **Choose collections when saving**, for pages, quotes and notes, or make a new one there. The next note
+  starts with the collections of the last one, for gathering several things in a row.
+- **The glass effects are gone.** The sidebar, menus and messages have solid colours again.
+- If a shortcut does nothing, another program or the browser already uses it: choose your own at
+  `opera://extensions/shortcuts` (or `chrome://` / `edge://`).
+
 ## Version 0.14: collections and notes
 
 - **Collections.** A folder says where a bookmark is kept; a collection is a page you put together about
@@ -96,11 +109,8 @@ To build it yourself instead, see [Build and run](#build-and-run).
   website, and tags named in the title.
 - **Reading list by age.** A menu shows only links added lately, or long ago. In the search box:
   `added:week`, `added:30d`, `added:2w`, and `added:>6m` for longer ago than that.
-- **Glass effects.** On Windows 11, whatever is behind the window shows softly through the sidebar and the title bar.
-  Menus and messages are slightly see-through. If the app can't start this way on a computer, it
-  turns glass off by itself.
 - **A bar for several selected bookmarks**, with reading list, move, tag and Trash.
-- **Settings…** in the sidebar holds the theme, glass effects, website icons, and a switch for
+- **Settings…** in the sidebar holds the theme, website icons, and a switch for
   each thing the app does in the background.
 
 ## Version 0.10: smarter search, long lists, all tabs at once
@@ -383,7 +393,7 @@ Double-click a bookmark to open it. Right-click bookmarks, folders and tags for 
 
 - `src/main.rs`: startup and window; `src/lib.rs`: what the app and the helper share, data folder
 - `src/host/main.rs`: the helper program the browser extension talks to
-- `src/bridge.rs`: the helper's requests (look up, save, edit, remove a page)
+- `src/bridge.rs`: the helper's requests (look up, save, edit, remove a page; save a note)
 - `src/search.rs`: the search box's words and filters
 - `src/suggest.rs`: tag suggestions
 - `src/pagetext.rs`: the text of the offline copies, for searching
@@ -392,7 +402,7 @@ Double-click a bookmark to open it. Right-click bookmarks, folders and tags for 
 - `src/app/collections_ui.rs`, `src/app/notes_ui.rs`: collections; writing notes
 - `src/wayback.rs`, `src/app/rescue_ui.rs`: finding copies of dead pages in the Wayback Machine
 - `src/offline.rs`, `src/app/offline_ui.rs`: offline copies of pages
-- `src/glass.rs`, `src/app/settings_ui.rs`: glass effects, and the Settings dialog
+- `src/app/settings_ui.rs`: the Settings dialog, and the bar for several selected bookmarks
 - `src/updates.rs`, `src/app/update_ui.rs`: checking GitHub for a new version, and installing it
 - `src/app/ui_tests.rs`: tests that run the real interface without a window
 - `src/browsers.rs`: Connect browsers: installs the extension's files and registers the helper

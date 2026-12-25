@@ -2163,7 +2163,7 @@ dependencies = [
 
 [[package]]
 name = "mobe-bookmarks"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "base64",
  "chrono",
@@ -2173,7 +2173,6 @@ dependencies = [
  "eframe",
  "encoding_rs",
  "image",
- "raw-window-handle",
  "rfd",
  "ring",
  "rusqlite",
@@ -2182,8 +2181,6 @@ dependencies = [
  "ureq",
  "url",
  "webbrowser",
- "windows-sys 0.61.2",
- "windows-version",
  "winresource",
  "zip",
 ]
@@ -4733,15 +4730,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
 dependencies = [
  "windows-link 0.2.1",
-]
-
-[[package]]
-name = "windows-version"
-version = "0.101.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8d861d7568bdca5d67bd1ab90c74ab2ebd8165a0353e25608b2b0b05e180762"
-dependencies = [
- "windows-link 0.101.0",
 ]
 
 [[package]]

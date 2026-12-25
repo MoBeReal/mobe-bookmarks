@@ -8,6 +8,10 @@ let info = null; // folders, tags and the saved bookmark, from the app
 let existing = null; // the bookmark, if this page is already saved
 let chosen = []; // tag names
 let activeSuggestion = -1;
+let mode = "page"; // or "note"
+
+/** Why this window was opened: { search }, { note, quote }, or nothing in particular. */
+const openedFor = chrome.runtime.sendMessage({ type: "opened" }).then((answer) => answer || {}, () => ({}));
 
 function ask(message) {
   return new Promise((resolve) => {
@@ -25,6 +29,8 @@ function ask(message) {
 
 function show(id) {
   for (const s of document.querySelectorAll(".state")) s.hidden = s.id !== id;
+  // The choice between page and note, while there is one.
+  $("modes").hidden = !(info && info.ok && ["form", "note-form", "problem"].includes(id));
 }
 
 function problem(title, text, { setup = false, detail = "" } = {}) {
@@ -40,6 +46,11 @@ function problem(title, text, { setup = false, detail = "" } = {}) {
 }
 
 async function start() {
+  const purpose = await openedFor;
+  if (purpose.search) {
+    searchFirst = true;
+    searchBox.focus();
+  }
   // ?tab=<id> picks the page (used when this window is opened as a normal tab for testing).
   const wanted = new URLSearchParams(location.search).get("tab");
   try {
@@ -48,11 +59,11 @@ async function start() {
     tab = null;
   }
   await offerAllTabs();
-  if (!tab || !/^https?:\/\//i.test(tab.url || "")) {
-    problem("This page can\u2019t be saved", "Only web pages (addresses starting with http or https) can be bookmarked.");
-    return;
-  }
-  info = await ask({ cmd: "info", url: tab.url, title: tab.title || "" });
+  let selected;
+  [info, selected] = await Promise.all([
+    ask({ cmd: "info", url: (isWebPage() && tab.url) || "", title: (tab && tab.title) || "" }),
+    selectedText(purpose.quote || ""),
+  ]);
   if (!info.ok) {
     if (info.notConnected) {
       problem("Connect MoBe Bookmarks first", "The extension saves pages through the MoBe Bookmarks app.", {
@@ -64,7 +75,34 @@ async function start() {
     }
     return;
   }
-  fill();
+  if (isWebPage()) fill();
+  await fillNote(selected);
+  setMode(purpose.note ? "note" : "page");
+}
+
+const isWebPage = () => Boolean(tab) && /^https?:\/\//i.test(tab.url || "");
+
+/** Shows the form for the page, or the one for a note. */
+function setMode(wanted) {
+  mode = wanted;
+  $("mode-page").setAttribute("aria-pressed", String(mode === "page"));
+  $("mode-note").setAttribute("aria-pressed", String(mode === "note"));
+  if (mode === "page" && !isWebPage()) {
+    problem("This page can\u2019t be saved", "Only web pages (addresses starting with http or https) can be bookmarked. You can still write a note.");
+    return;
+  }
+  show(mode === "note" ? "note-form" : "form");
+  // Not while searching, or when this window was opened to search.
+  if (searchFirst || searchBox.value) return;
+  const field = mode === "note" ? $("note-text") : $("title");
+  field.focus();
+  field.setSelectionRange(field.value.length, field.value.length);
+}
+for (const m of ["page", "note"]) {
+  $(`mode-${m}`).addEventListener("click", () => {
+    searchFirst = false;
+    setMode(m);
+  });
 }
 
 // ---- the form ----------------------------------------------------------------
@@ -110,13 +148,7 @@ function fill() {
   if (existing && existing.notes) openNotes();
   $("notes").value = existing ? existing.notes : "";
   $("read-later").checked = Boolean(existing && existing.read_later);
-
-  show("form");
-  // Not while searching, or when this window was opened to search.
-  if (searchFirst || searchBox.value) return;
-  const title = $("title");
-  title.focus();
-  title.setSelectionRange(title.value.length, title.value.length);
+  pageCollections = new CollectionPicker("page-collections", (existing && existing.collections) || []);
 }
 
 function openNotes() {
@@ -293,6 +325,166 @@ $("tags").addEventListener("click", (e) => {
   if (e.target === $("tags")) tagInput.focus();
 });
 
+// ---- collections -------------------------------------------------------------------
+
+/** Chips for the chosen collections, and a menu to add others or name a new one. */
+class CollectionPicker {
+  constructor(id, chosen) {
+    const box = $(id);
+    this.known = info.collections; // missing if the helper is older than this extension
+    this.chosen = [...chosen];
+    this.chips = box.querySelector(".chips");
+    this.select = box.querySelector("select");
+    this.name = box.querySelector(".new-collection");
+    box.hidden = !this.known;
+    if (!this.known) return;
+    this.select.addEventListener("change", () => {
+      const isNew = this.select.value === "new";
+      this.name.hidden = !isNew;
+      if (isNew) {
+        this.name.focus();
+        return;
+      }
+      if (this.select.value) this.chosen.push(Number(this.select.value));
+      this.draw();
+    });
+    this.draw();
+  }
+
+  draw() {
+    const styles = info.tag_styles[dark() ? "dark" : "light"];
+    const picked = this.known.filter((c) => this.chosen.includes(c.id));
+    this.chips.replaceChildren(...picked.map((c) => {
+      const chip = document.createElement("span");
+      chip.className = "chip";
+      const [bg, fg] = styles[c.color % styles.length];
+      chip.style.cssText = `background:${bg};color:${fg}`;
+      chip.textContent = c.name;
+      const x = document.createElement("button");
+      x.type = "button";
+      x.textContent = "\u00d7";
+      x.title = `Take out of \u201c${c.name}\u201d`;
+      x.addEventListener("click", () => {
+        this.chosen = this.chosen.filter((id) => id !== c.id);
+        this.draw();
+        this.select.focus();
+      });
+      chip.append(x);
+      return chip;
+    }));
+    const others = this.known.filter((c) => !this.chosen.includes(c.id));
+    this.select.replaceChildren(
+      new Option(picked.length ? "Add another\u2026" : "None", ""),
+      ...others.map((c) => new Option(c.name, String(c.id))),
+      new Option("+ New collection\u2026", "new"),
+    );
+    if (!this.name.hidden) this.select.value = "new";
+  }
+
+  /** What to send to the app. */
+  answer() {
+    if (!this.known) return {};
+    return { collections: this.chosen, new_collection: this.name.hidden ? "" : this.name.value.trim() };
+  }
+}
+
+let pageCollections = null;
+let noteCollections = null;
+
+// ---- a note, or selected text --------------------------------------------------------
+
+let quote = "";
+
+/** The text selected on the page. The right-click menu knows it too (`fromMenu`), but without its line breaks. */
+async function selectedText(fromMenu) {
+  const plain = (s) => s.replace(/\s+/g, " ").trim();
+  let texts = [];
+  if (isWebPage()) {
+    try {
+      const frames = await chrome.scripting.executeScript({
+        target: { tabId: tab.id, allFrames: true },
+        func: () => String(getSelection() || ""),
+      });
+      texts = frames.map((f) => (f.result || "").trim()).filter(Boolean);
+    } catch {
+      // Pages that extensions can't look into, such as the browser's web store.
+    }
+  }
+  if (!fromMenu) return texts[0] || "";
+  return texts.find((t) => plain(t) === plain(fromMenu)) || fromMenu.trim();
+}
+
+async function fillNote(selected) {
+  quote = selected;
+  $("mode-note").textContent = quote ? "Selected text" : "Note";
+  noteCollections = new CollectionPicker("note-collections", info.note_collections || []);
+  $("note-page-row").hidden = !isWebPage();
+  $("note-page-row").title = isWebPage() ? tab.url : "";
+  $("note-page").checked = Boolean(quote);
+  // Clicking outside this window closes it: what was being written is still there next time.
+  const { noteDraft } = await chrome.storage.session.get("noteDraft");
+  $("note-text").value = noteDraft || "";
+  drawQuote();
+}
+
+function drawQuote() {
+  $("quote-row").hidden = !quote;
+  $("quote").textContent = quote;
+  $("note-label").textContent = quote ? "Your own words (optional)" : "Note";
+  $("note-text").rows = quote ? 3 : 6;
+  $("note-text").placeholder = quote ? "" : "What\u2019s on your mind?";
+  $("note-save").textContent = quote ? "Save quote" : "Save note";
+}
+
+$("no-quote").addEventListener("click", () => {
+  quote = "";
+  $("note-page").checked = false;
+  drawQuote();
+  $("note-text").focus();
+});
+$("note-text").addEventListener("input", () => {
+  $("note-error").hidden = true;
+  chrome.storage.session.set({ noteDraft: $("note-text").value });
+});
+$("note-cancel").addEventListener("click", async () => {
+  await chrome.storage.session.remove("noteDraft");
+  window.close();
+});
+
+$("note-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const problemWith = (text) => {
+    $("note-error").textContent = text;
+    $("note-error").hidden = false;
+    busy(false);
+  };
+  const text = $("note-text").value.trim();
+  if (!text && !quote) return problemWith("Write something first.");
+  busy(true);
+  const withPage = isWebPage() && $("note-page").checked;
+  const answer = await ask({
+    cmd: "save_note",
+    quote,
+    text,
+    page_title: withPage ? tab.title || "" : "",
+    page_url: withPage ? tab.url : "",
+    ...noteCollections.answer(),
+  });
+  if (!answer.ok) return problemWith(tooOld(answer) || answer.error);
+  await chrome.storage.session.remove("noteDraft");
+  showDone(quote ? "Quote saved" : "Note saved", inPlaces(["your notes", ...answer.collections]));
+});
+
+/** "In A, B and C" */
+function inPlaces(names) {
+  const last = names.pop();
+  return `In ${names.length ? `${names.join(", ")} and ` : ""}${last}`;
+}
+
+/** What to say if the helper doesn't know a request yet. */
+const tooOld = (answer) =>
+  /^Unknown request/.test(answer.error) && "Open the MoBe Bookmarks app once, so it can update its helper, then try again.";
+
 // ---- saving ----------------------------------------------------------------------
 
 function busy(on) {
@@ -333,10 +525,12 @@ $("form").addEventListener("submit", async (e) => {
     tags: chosen,
     notes: $("notes").value,
     read_later: $("read-later").checked,
+    ...pageCollections.answer(),
   });
   if (!answer.ok) return fail(answer.error);
-  const where = $("read-later").checked ? `In ${answer.folder} and on your reading list` : `In ${answer.folder}`;
-  finished(answer.updated ? "Changes saved" : "Saved", where, true);
+  const places = [answer.folder, ...(answer.collections || [])];
+  if ($("read-later").checked) places.push("your reading list");
+  finished(answer.updated ? "Changes saved" : "Saved", inPlaces(places), true);
 });
 
 $("remove").addEventListener("click", async () => {
@@ -351,7 +545,7 @@ $("cancel").addEventListener("click", () => window.close());
 document.addEventListener("keydown", (e) => {
   // In the search box, Ctrl+Enter opens the result in the background instead.
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && e.target !== searchBox) {
-    const form = [$("form"), $("tabs-form")].find((f) => !f.hidden);
+    const form = [$("form"), $("note-form"), $("tabs-form")].find((f) => !f.hidden);
     if (form) {
       e.preventDefault();
       form.requestSubmit();
@@ -565,9 +759,7 @@ async function search() {
   if (!answer.ok) {
     note.textContent = answer.notConnected
       ? "MoBe Bookmarks isn\u2019t connected. In the app, open Browser extension\u2026 and press Connect browsers."
-      : /^Unknown request/.test(answer.error)
-        ? "Open the MoBe Bookmarks app once, so it can update its helper, then try again."
-        : answer.error;
+      : tooOld(answer) || answer.error;
   } else if (!found.length) {
     note.textContent = "No bookmarks found.";
   } else {
@@ -671,15 +863,5 @@ searchBox.addEventListener("keydown", async (e) => {
     search();
   }
 });
-
-chrome.runtime.sendMessage({ type: "opened" }).then(
-  (answer) => {
-    if (answer && answer.search) {
-      searchFirst = true;
-      searchBox.focus();
-    }
-  },
-  () => {}
-);
 
 start();

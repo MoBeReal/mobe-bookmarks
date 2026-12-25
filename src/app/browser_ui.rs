@@ -97,7 +97,8 @@ impl BookmarkApp {
         ui.label(
             RichText::new(
                 "With the MoBe Bookmarks extension, a button in Opera, Chrome or Edge saves the page you\u{2019}re on, \
-                 with a folder, tags and the reading list. It works even when this app is closed.",
+                 with a folder, tags, collections and the reading list. It also keeps text you select, \
+                 and quick notes. It works even when this app is closed.",
             )
             .size(13.0)
             .color(c.text_2),

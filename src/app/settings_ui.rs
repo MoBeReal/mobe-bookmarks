@@ -1,50 +1,17 @@
-//! The "Settings" dialog, and the glass look.
+//! The "Settings" dialog, and the bar for several selected bookmarks.
 
-use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Shadow, Stroke, Ui};
+use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Ui};
 
 use super::BookmarkApp;
 use crate::theme::ThemeChoice;
-use crate::{glass, theme, widgets};
+use crate::{theme, widgets};
 
 /// Frame for things that float over the list (messages, the selection bar, the drag label).
-/// With glass on: slightly see-through, with a bright edge and a soft shadow.
-pub(super) fn floating_frame(fill: Color32, glass: bool, radius: u8) -> Frame {
-    let frame = Frame::new().fill(fill).corner_radius(CornerRadius::same(radius));
-    if !glass {
-        return frame;
-    }
-    // The edge stands out from the fill: light on dark glass, and white on light glass.
-    let edge = Color32::from_white_alpha(if fill.intensity() < 0.5 { 60 } else { 200 });
-    let opacity = if fill.intensity() < 0.5 { 0.93 } else { 0.96 };
-    frame.fill(fill.gamma_multiply(opacity)).stroke(Stroke::new(1.0, edge)).shadow(Shadow {
-        offset: [0, 6],
-        blur: 22,
-        spread: 0,
-        color: Color32::from_black_alpha(if theme::is_dark() { 130 } else { 60 }),
-    })
+pub(super) fn floating_frame(fill: Color32, radius: u8) -> Frame {
+    Frame::new().fill(fill).corner_radius(CornerRadius::same(radius))
 }
 
 impl BookmarkApp {
-    /// Keeps the window's backdrop in line with the settings and the theme.
-    pub(super) fn update_backdrop(&mut self, frame: &eframe::Frame) {
-        if !self.see_through {
-            return;
-        }
-        let wanted = (self.glass, theme::is_dark());
-        if self.applied_backdrop != Some(wanted) {
-            let done = glass::set_backdrop(frame, wanted.0, wanted.1);
-            self.backdrop = wanted.0 && done;
-            self.applied_backdrop = Some(wanted);
-        }
-        // A few frames on screen: starting with glass works on this computer.
-        if self.frames < 5 {
-            self.frames += 1;
-            if self.frames == 5 {
-                glass::started(&self.db);
-            }
-        }
-    }
-
     /// Returns true when the dialog should close.
     pub(super) fn settings_dialog(&mut self, ui: &mut Ui) -> bool {
         ui.set_width(500.0);
@@ -84,25 +51,6 @@ impl BookmarkApp {
             }
         });
         ui.add_space(6.0);
-        if widgets::checkbox(ui, &mut self.glass, "Glass effects").changed() {
-            save(self.db.set_setting(glass::SETTING, on_off(self.glass)));
-            self.applied_dark = None; // menus change too
-        }
-        note(
-            ui,
-            if !glass::backdrop_supported() {
-                "Slightly see-through menus and messages. On Windows 11, whatever is behind the \
-                 window also shows softly through the sidebar."
-            } else if self.glass && !self.see_through {
-                "Close and reopen the app to see glass in the sidebar."
-            } else if self.glass && !glass::transparency_effects() {
-                "Transparency effects are off in Windows, so the sidebar can\u{2019}t be see-through. Turn them \
-                 on in Windows Settings > Personalization > Colors."
-            } else {
-                "Whatever is behind the window shows softly through the sidebar while the app is active. Menus \
-                 and messages are slightly see-through."
-            },
-        );
         ui.horizontal(|ui| {
             if widgets::checkbox(ui, &mut self.show_icons, "Website icons").changed() {
                 save(self.db.set_setting("icons", on_off(self.show_icons)));
@@ -174,7 +122,7 @@ impl BookmarkApp {
             .order(egui::Order::Middle)
             .anchor(egui::Align2::CENTER_BOTTOM, egui::Vec2::new(125.0, -20.0)) // centred on the list
             .show(ctx, |ui| {
-                floating_frame(theme::p().app_bg, self.glass, 12)
+                floating_frame(theme::p().app_bg, 12)
                     .inner_margin(Margin::symmetric(12, 8))
                     .stroke(Stroke::new(1.0, theme::p().border))
                     .show(ui, |ui| {

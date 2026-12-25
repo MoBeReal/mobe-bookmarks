@@ -125,6 +125,21 @@ impl Bookmark {
         self.notes.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Empty note")
     }
 
+    /// For a note with the address of a web page as its last line (as quotes saved from the
+    /// browser have): that address.
+    pub fn source(&self) -> Option<&str> {
+        let last = self.notes.trim_end().lines().next_back()?.trim();
+        let lower = last.to_ascii_lowercase();
+        let web = lower.starts_with("http://") || lower.starts_with("https://");
+        (self.is_note() && web && !last.contains(char::is_whitespace)).then_some(last)
+    }
+
+    /// A note's text without the address at the end, unless that is all there is.
+    pub fn text_without_source(&self) -> &str {
+        let text = self.source().and_then(|s| self.notes.trim_end().strip_suffix(s)).map(str::trim_end);
+        text.filter(|t| !t.is_empty()).unwrap_or(&self.notes)
+    }
+
     /// The website this is about (for a copy in the Wayback Machine, the original one).
     pub fn domain(&self) -> String {
         domain_of(self.original_url.as_deref().unwrap_or(&self.url))

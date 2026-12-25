@@ -221,6 +221,7 @@ impl BookmarkApp {
     /// Below a note's text: when it was written, its folder and its tags.
     fn note_caption(&self, b: &Bookmark) -> String {
         let mut parts = vec!["Note".to_string(), day_label(b.added_at)];
+        parts.extend(b.source().map(|url| format!("From {}", crate::db::domain_of(url))));
         parts.extend(b.folder_id.map(|f| self.lib.folder_path(f)));
         let mut tags: Vec<&str> = b.tag_ids.iter().filter_map(|t| self.lib.tag(*t)).map(|t| t.name.as_str()).collect();
         tags.sort_by_key(|t| t.to_lowercase());
@@ -266,14 +267,16 @@ impl BookmarkApp {
                     }
                     Some(b) if b.is_note() => {
                         // Room for the buttons on the right.
-                        let w = width - 2.0 * CARD_MARGIN.x - 98.0;
+                        let buttons = if b.source().is_some() { 130.0 } else { 98.0 };
+                        let w = width - 2.0 * CARD_MARGIN.x - buttons;
+                        let body_text = b.text_without_source();
                         let caption = format!("\n{}", self.note_caption(b));
                         let (bold, body) = (theme::semibold(14.5), FontId::proportional(14.0));
                         // Cut here, so the caption below it isn't.
-                        let text = wrapped(ui, &[(&b.notes, body.clone(), p.text)], w, CARD_LINES);
+                        let text = wrapped(ui, &[(body_text, body.clone(), p.text)], w, CARD_LINES);
                         let mut shown_text: String = text.rows.iter().map(|r| r.text() + "\n").collect();
                         if !text.elided {
-                            shown_text = b.notes.clone();
+                            shown_text = body_text.to_string();
                         }
                         let title = if b.title.is_empty() || b.notes.is_empty() {
                             b.title.clone()

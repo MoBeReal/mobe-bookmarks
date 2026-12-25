@@ -47,6 +47,7 @@ chrome.runtime.onInstalled.addListener(() => {
     const menu = (id, title, contexts) => chrome.contextMenus.create({ id, title, contexts, documentUrlPatterns: ["http://*/*", "https://*/*"] });
     menu("save-page", "Save page to MoBe Bookmarks…", ["page"]);
     menu("read-later-page", "Add page to reading list", ["page"]);
+    menu("save-quote", "Save selected text to MoBe Bookmarks…", ["selection"]);
     chrome.contextMenus.create({ id: "save-link", title: "Save link to MoBe Bookmarks", contexts: ["link"], targetUrlPatterns: ["http://*/*", "https://*/*"] });
     chrome.contextMenus.create({ id: "read-later-link", title: "Add link to reading list", contexts: ["link"], targetUrlPatterns: ["http://*/*", "https://*/*"] });
   });
@@ -62,6 +63,9 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         quickSave(tab, tab.url, tab.title, false);
       }
       break;
+    case "save-quote":
+      if (!(await openWindow({ note: true, quote: info.selectionText || "" }))) quickNote(tab, info.selectionText || "");
+      break;
     case "read-later-page":
       quickSave(tab, tab.url, tab.title, true);
       break;
@@ -75,18 +79,23 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   }
 });
 
-let openedToSearch = 0; // when the search shortcut was pressed
+let openedFor = null; // what the save window was opened to do, for it to ask: { at, search, note, quote }
+
+/** Opens the save window to do something in particular. False if this browser can't open it. */
+async function openWindow(purpose) {
+  openedFor = { ...purpose, at: Date.now() };
+  try {
+    await chrome.action.openPopup();
+    return true;
+  } catch {
+    openedFor = null;
+    return false;
+  }
+}
 
 chrome.commands.onCommand.addListener(async (command, tab) => {
-  if (command === "search") {
-    openedToSearch = Date.now();
-    try {
-      await chrome.action.openPopup();
-    } catch {
-      openedToSearch = 0; // no window to open it in
-    }
-    return;
-  }
+  if (command === "search") return void openWindow({ search: true });
+  if (command === "note") return void openWindow({ note: true });
   if (command !== "reading-list") return;
   tab = tab || (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
   if (tab) quickSave(tab, tab.url, tab.title, true);
@@ -106,6 +115,13 @@ async function quickSave(tab, url, title, readLater) {
   else text = "Saved to Unsorted in MoBe Bookmarks";
   flash(tab, "✓", GREEN, text);
   if (tab && url === tab.url) saved.set(url, true);
+}
+
+/** Saves selected text without asking, where the save window can't be opened. */
+async function quickNote(tab, quote) {
+  const answer = await ask({ cmd: "save_note", quote, page_title: tab.title || "", page_url: tab.url });
+  if (answer.ok) flash(tab, "✓", GREEN, "Saved to your notes in MoBe Bookmarks");
+  else flash(tab, "!", RED, problemText(answer));
 }
 
 function problemText(answer) {
@@ -209,8 +225,8 @@ chrome.windows.onFocusChanged.addListener(() => {
 // The save window reports what it did.
 chrome.runtime.onMessage.addListener((message, _sender, reply) => {
   if (message && message.type === "opened") {
-    reply({ search: Date.now() - openedToSearch < 3000 });
-    openedToSearch = 0;
+    reply(openedFor && Date.now() - openedFor.at < 3000 ? openedFor : {});
+    openedFor = null;
     return;
   }
   if (message && message.type === "changed" && message.url) {

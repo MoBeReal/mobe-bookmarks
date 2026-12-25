@@ -8,7 +8,6 @@ pub mod browsers;
 pub mod db;
 pub mod export;
 pub mod favicons;
-pub mod glass;
 pub mod importer;
 pub mod linkcheck;
 pub mod offline;
