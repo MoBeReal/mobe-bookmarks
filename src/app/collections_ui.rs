@@ -265,8 +265,8 @@ impl BookmarkApp {
                         32.0
                     }
                     Some(b) if b.is_note() => {
-                        // Room for the button on the right.
-                        let w = width - 2.0 * CARD_MARGIN.x - 34.0;
+                        // Room for the buttons on the right.
+                        let w = width - 2.0 * CARD_MARGIN.x - 98.0;
                         let caption = format!("\n{}", self.note_caption(b));
                         let (bold, body) = (theme::semibold(14.5), FontId::proportional(14.0));
                         // Cut here, so the caption below it isn't.
@@ -340,10 +340,23 @@ impl BookmarkApp {
         }
         let color =
             if matches!(drag.as_deref(), Some(Drag::Heading(i)) if *i == place.index) { p.text_3 } else { p.text };
-        let g = widgets::truncated(ui, text, theme::semibold(15.0), color, rect.width() - 24.0);
+        let g = widgets::truncated(ui, text, theme::semibold(15.0), color, rect.width() - 90.0);
         ui.painter().galley(Pos2::new(rect.left() + 12.0, rect.center().y - g.size().y / 2.0), g, color);
 
         let mut push = |a| actions.push(Action::Collection(a));
+        if drag.is_none() {
+            let active = resp.contains_pointer() || resp.context_menu_opened();
+            let button = |x: f32, icon, tip: &str| {
+                let center = Pos2::new(rect.right() - x, rect.center().y);
+                widgets::row_button(ui, center, resp.id.with(tip), icon, tip, !active)
+            };
+            if button(24.0, Icon::Cross, "Remove this heading. What is below it stays.") {
+                push(CollectionAction::RemoveHeading(place.id, place.index));
+            }
+            if active && button(56.0, Icon::Pencil, "Edit heading") {
+                push(CollectionAction::EditHeading(place.id, place.index));
+            }
+        }
         if resp.drag_started() {
             resp.dnd_set_drag_payload(Drag::Heading(place.index));
         }

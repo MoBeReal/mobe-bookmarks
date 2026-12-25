@@ -1836,28 +1836,32 @@ impl BookmarkApp {
 
         // Right side: hover actions, then badges and tags (right to left)
         let mut right = rect.right() - 10.0;
-        let mut open_clicked = false;
-        let mut edit_clicked = false;
-        for (icon, tip, clicked) in
-            [(Icon::Pencil, "Edit  (F2)", &mut edit_clicked), (Icon::External, "Open in browser", &mut open_clicked)]
-        {
-            if b.is_note() && matches!(icon, Icon::External) {
-                continue;
-            }
-            let r = Rect::from_center_size(Pos2::new(right - 14.0, mid), Vec2::splat(28.0));
+        let mut clicked = None;
+        let mut buttons = vec![(Icon::Pencil, "Edit  (F2)")];
+        if b.is_note() {
+            buttons.insert(0, (Icon::Trash, "Delete this note: moves it to the Trash"));
+        } else {
+            buttons.push((Icon::External, "Open in browser"));
+        }
+        if place.is_some() {
+            let tip = if b.is_note() {
+                "Take out of this collection. The note is kept, under Notes."
+            } else {
+                "Take out of this collection. The bookmark is kept."
+            };
+            buttons.insert(0, (Icon::Cross, tip));
+        }
+        let active = hovered || (selected && self.selected.len() == 1);
+        for (icon, tip) in buttons {
+            // On a note's card, the ways to remove it are always in sight.
+            let always = card.is_some() && matches!(icon, Icon::Cross | Icon::Trash);
+            let center = Pos2::new(right - 14.0, mid);
             right -= 32.0;
-            if (hovered || (selected && self.selected.len() == 1)) && drag.is_none() {
-                let br = ui.interact(r, resp.id.with(tip), Sense::click()).on_hover_text(tip);
-                if br.hovered() {
-                    ui.painter().rect_filled(r, CornerRadius::same(6), theme::p().border);
-                }
-                widgets::paint_icon(
-                    ui.painter(),
-                    r.center(),
-                    icon,
-                    if br.hovered() { theme::p().text } else { theme::p().text_2 },
-                );
-                *clicked = br.on_hover_cursor(CursorIcon::PointingHand).clicked();
+            if (active || always)
+                && drag.is_none()
+                && widgets::row_button(ui, center, resp.id.with(tip), icon, tip, !active)
+            {
+                clicked = Some(icon);
             }
         }
         right -= 6.0;
@@ -2004,13 +2008,19 @@ impl BookmarkApp {
                 None => actions.push(Action::AskMerge { target: b.id, dragged: ids.clone() }),
             }
         }
-        if open_clicked || resp.double_clicked() {
-            actions.push(Action::Open(b.id));
-        } else if edit_clicked {
-            actions.push(Action::EditBookmark(b.id));
-        } else if resp.clicked() {
-            let m = ui.input(|i| i.modifiers);
-            actions.push(Action::Select { id: b.id, ctrl: m.command, shift: m.shift });
+        match (clicked, place) {
+            (Some(Icon::Pencil), _) => actions.push(Action::EditBookmark(b.id)),
+            (Some(Icon::External), _) => actions.push(Action::Open(b.id)),
+            (Some(Icon::Trash), _) => actions.push(Action::TrashMany(vec![b.id])),
+            (Some(Icon::Cross), Some(place)) => {
+                actions.push(Action::Collection(CollectionAction::Remove(place.id, vec![b.id])))
+            }
+            _ if resp.double_clicked() => actions.push(Action::Open(b.id)),
+            _ if resp.clicked() => {
+                let m = ui.input(|i| i.modifiers);
+                actions.push(Action::Select { id: b.id, ctrl: m.command, shift: m.shift });
+            }
+            _ => {}
         }
         if resp.secondary_clicked() && !selected {
             actions.push(Action::Select { id: b.id, ctrl: false, shift: false });

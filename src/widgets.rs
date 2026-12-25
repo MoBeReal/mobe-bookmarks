@@ -158,8 +158,28 @@ pub enum Icon {
     Settings,
     Search,
     Note,
+    /// Takes something away without deleting it.
+    Cross,
     /// A square of this colour, for collections.
     Swatch(Color32),
+}
+
+/// A small button at the right of a row. `quiet` ones are always there, so they are drawn lighter.
+pub fn row_button(ui: &Ui, center: Pos2, id: egui::Id, icon: Icon, tip: &str, quiet: bool) -> bool {
+    let r = Rect::from_center_size(center, Vec2::splat(28.0));
+    let resp = ui.interact(r, id, Sense::click()).on_hover_text(tip);
+    let p = theme::p();
+    let color = match (resp.hovered(), icon) {
+        (true, Icon::Trash) => p.danger,
+        (true, _) => p.text,
+        (false, _) if quiet => p.text_3,
+        (false, _) => p.text_2,
+    };
+    if resp.hovered() {
+        ui.painter().rect_filled(r, CornerRadius::same(6), p.border);
+    }
+    paint_icon(ui.painter(), center, icon, color);
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
 pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
@@ -224,6 +244,10 @@ pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
             p.line_segment([pt(0.0, -7.0), pt(0.0, 2.5)], st);
             p.add(egui::Shape::line(vec![pt(-3.5, -1.0), pt(0.0, 2.5), pt(3.5, -1.0)], st));
             p.add(egui::Shape::line(vec![pt(-6.5, 1.5), pt(-6.5, 6.5), pt(6.5, 6.5), pt(6.5, 1.5)], st));
+        }
+        Icon::Cross => {
+            p.line_segment([pt(-4.5, -4.5), pt(4.5, 4.5)], st);
+            p.line_segment([pt(-4.5, 4.5), pt(4.5, -4.5)], st);
         }
         Icon::Trash => {
             p.line_segment([pt(-6.5, -4.5), pt(6.5, -4.5)], st);

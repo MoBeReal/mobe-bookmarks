@@ -867,3 +867,59 @@ fn dragging_in_a_collection() {
     assert_eq!(b.app.visible_ids(), [2, 3, 1]);
     assert_eq!(b.app.undo.len(), 1);
 }
+
+/// The buttons on notes and headings: a cross takes out of the collection, the bin deletes the note.
+#[test]
+fn remove_buttons_in_a_collection() {
+    let mut b = Bench::new("collection-buttons", 5);
+    let ctx = b.ctx.clone();
+    let c = b.app.db.add_collection("Mine", "", 0, &[1]).unwrap();
+    b.app.reload();
+    b.app.apply(&ctx, Action::Show(View::Collection(c)));
+    b.app.apply(&ctx, Action::Collection(CollectionAction::NewHeading(c, Some(0))));
+    b.frame(vec![]);
+    b.frame(vec![Event::Text("Start".into())]);
+    b.press(Key::Enter);
+    b.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+    b.frame(vec![]);
+    b.frame(vec![Event::Text("A thought".into())]);
+    b.key(Key::Enter, Modifiers::COMMAND);
+    b.frame(vec![]);
+    let note = b.app.lib.notes[0].id;
+    let row = |id: Id| egui::Id::unique(("bookmark", id));
+    let click = |b: &mut Bench, row: egui::Id, from_right: f32, y: f32| {
+        // Rows are read where the last frame but one had them.
+        b.frame(vec![]);
+        b.frame(vec![]);
+        let r = b.ctx.read_response(row).unwrap().rect;
+        let pos = egui::Pos2::new(r.right() - from_right, r.top() + y);
+        b.frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let button = egui::PointerButton::Primary;
+            b.frame(vec![Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }]);
+        }
+        b.frame(vec![]);
+    };
+    let count = |b: &Bench| b.app.lib.collection(c).unwrap().items.len();
+    assert_eq!(count(&b), 3);
+
+    click(&mut b, egui::Id::unique(("heading", c, 0usize)), 24.0, 16.0);
+    assert_eq!((count(&b), b.app.visible_ids()), (2, vec![1, note]), "only the heading goes");
+
+    click(&mut b, row(note), 24.0, 24.0);
+    assert_eq!(b.app.visible_ids(), [1]);
+    assert_eq!(b.app.lib.notes.len(), 1, "the note is kept");
+    b.key(Key::Z, Modifiers::COMMAND);
+    b.frame(vec![]);
+
+    click(&mut b, row(note), 56.0, 24.0);
+    assert_eq!(b.app.visible_ids(), [1]);
+    assert!(b.app.lib.notes.is_empty(), "in the Trash");
+    b.key(Key::Z, Modifiers::COMMAND);
+    b.frame(vec![]);
+    assert_eq!(b.app.visible_ids(), [1, note]);
+
+    click(&mut b, row(1), 24.0, 24.0);
+    assert_eq!(b.app.visible_ids(), [note]);
+    assert!(b.app.lib.bookmark(1).is_some());
+}

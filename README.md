@@ -22,7 +22,8 @@ To build it yourself instead, see [Build and run](#build-and-run).
   as you like, and stays in its folder.
 - **Arrange it your way.** Drag bookmarks, notes and headings up and down. **+ Heading** splits the page
   into parts, and right-click → *Add a comment…* says why a bookmark is there (shown only in that
-  collection). **Delete** takes something out of the collection without deleting it.
+  collection). The **×** on a row, or the **Delete** key, takes something out of the collection without
+  deleting it. Notes also have a bin, which moves the note itself to the Trash.
 - **Notes that don't need a web address.** **Ctrl+Shift+N** opens an empty note from anywhere in the app:
   type, press Ctrl+Enter, done. It goes into the folder, tag or collection you're looking at. All of them
   are under **Notes** in the sidebar, and they can have a title, a folder and tags.
