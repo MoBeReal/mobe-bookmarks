@@ -333,6 +333,8 @@ enum DropTarget {
 enum Action {
     Show(View),
     Open(Id),
+    /// The page that a note is from.
+    OpenSource(Id),
     AddBookmark,
     /// Write a note, in this folder.
     AddNote(Option<Id>),
@@ -523,13 +525,6 @@ pub struct BookmarkApp {
     offline_requested: HashSet<Id>,
     offline_revision: Option<u64>,
     saver: Option<crate::offline::Saver>,
-    /// Glass effects: the setting; whether the window was opened see-through; whether the
-    /// Windows backdrop is showing; and the (glass, dark) it was last set up for.
-    glass: bool,
-    see_through: bool,
-    backdrop: bool,
-    applied_backdrop: Option<(bool, bool)>,
-    frames: u32,
     theme_choice: theme::ThemeChoice,
     /// Website icons (inside a RefCell: rows are drawn through `&self`).
     icons: RefCell<icons::IconCache>,
@@ -548,26 +543,22 @@ pub struct BookmarkApp {
     browser_seen: Option<String>,
     /// The theme last applied (true = dark), so it is only redone when it changes.
     applied_dark: Option<bool>,
+    /// The choice of theme the window's title bar was last told about.
+    applied_theme: Option<theme::ThemeChoice>,
     focus_search: bool,
     /// Take the keyboard out of the search box, so it moves in the list.
     leave_search: bool,
 }
 
 impl BookmarkApp {
-    /// `see_through`: the window was opened for the glass backdrop.
-    pub fn new(cc: &eframe::CreationContext<'_>, db: Db, see_through: bool) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, db: Db) -> Self {
         // Once a day, keep a copy of everything.
         let backup_error = crate::backups::daily(&db).err();
         let mut app = Self::with_db(&cc.egui_ctx, db);
-        app.see_through = see_through;
         app.tidy_offline();
         app.window_place = cc.storage.and_then(|s| s.get_string(WINDOW_KEY));
         // Today's backup, and any made while the folder wasn't there.
         app.second_copy.start(&app.db);
-        if app.db.setting("glass_notice").as_deref() == Some("yes") {
-            let _ = app.db.set_setting("glass_notice", "no");
-            app.notify_error("Glass effects were turned off: the app didn\u{2019}t open properly with them last time");
-        }
         browser_ui::watch_database(cc.egui_ctx.clone(), app.db.path().to_path_buf());
         // Keep the extension's files and the helper up to date with this version.
         std::thread::spawn(crate::browsers::refresh_if_connected);
@@ -591,7 +582,7 @@ impl BookmarkApp {
         let expanded = lib.folders.iter().map(|f| f.id).collect();
         let updates = update_ui::Updates::new(&db);
         let on = |key: &str| db.setting(key).as_deref() != Some("off");
-        let (auto_check, offline_on, glass) = (on("auto_check"), on("offline"), on(crate::glass::SETTING));
+        let (auto_check, offline_on) = (on("auto_check"), on("offline"));
         let offline = db.offline_copies().unwrap_or_default();
         let mut app = Self {
             db,
@@ -633,13 +624,9 @@ impl BookmarkApp {
             offline_requested: HashSet::new(),
             offline_revision: None,
             saver: None,
-            glass,
-            see_through: false,
-            backdrop: false,
-            applied_backdrop: None,
-            frames: 0,
             theme_choice,
             applied_dark: None,
+            applied_theme: None,
             icons,
             show_icons,
             logo: load_logo(ctx),
@@ -1204,7 +1191,7 @@ impl BookmarkApp {
                 drop_ok: false,
             },
         );
-        if r.row.on_hover_text("Theme, glass effects, weekly link check, offline copies…").clicked() {
+        if r.row.on_hover_text("Theme, weekly link check, offline copies…").clicked() {
             actions.push(Action::OpenSettings);
         }
         if self.version_line(ui) {
@@ -1840,6 +1827,9 @@ impl BookmarkApp {
         let mut buttons = vec![(Icon::Pencil, "Edit  (F2)")];
         if b.is_note() {
             buttons.insert(0, (Icon::Trash, "Delete this note: moves it to the Trash"));
+            if b.source().is_some() {
+                buttons.push((Icon::External, "Open the page this is from"));
+            }
         } else {
             buttons.push((Icon::External, "Open in browser"));
         }
@@ -2010,6 +2000,7 @@ impl BookmarkApp {
         }
         match (clicked, place) {
             (Some(Icon::Pencil), _) => actions.push(Action::EditBookmark(b.id)),
+            (Some(Icon::External), _) if b.is_note() => actions.push(Action::OpenSource(b.id)),
             (Some(Icon::External), _) => actions.push(Action::Open(b.id)),
             (Some(Icon::Trash), _) => actions.push(Action::TrashMany(vec![b.id])),
             (Some(Icon::Cross), Some(place)) => {
@@ -2397,6 +2388,13 @@ impl BookmarkApp {
                     && let Err(e) = webbrowser::open(&b.url)
                 {
                     self.notify_error(format!("Could not open the link: {e}"));
+                }
+            }
+            Action::OpenSource(id) => {
+                if let Some(url) = self.lib.bookmark(id).and_then(Bookmark::source)
+                    && let Err(e) = webbrowser::open(url)
+                {
+                    self.notify_error(format!("Could not open the page: {e}"));
                 }
             }
             Action::CopyLink(id) => {
@@ -3303,14 +3301,15 @@ impl BookmarkApp {
             .fixed_pos(pos + Vec2::new(16.0, 10.0))
             .interactable(false)
             .show(ctx, |ui| {
-                settings_ui::floating_frame(theme::p().inverse_bg, self.glass, 7)
-                    .inner_margin(Margin::symmetric(10, 5))
-                    .show(ui, |ui| {
+                settings_ui::floating_frame(theme::p().inverse_bg, 7).inner_margin(Margin::symmetric(10, 5)).show(
+                    ui,
+                    |ui| {
                         ui.add(
                             egui::Label::new(RichText::new(text).size(13.0).color(theme::p().inverse_text))
                                 .wrap_mode(egui::TextWrapMode::Extend),
                         );
-                    });
+                    },
+                );
             });
     }
 
@@ -3418,7 +3417,6 @@ impl BookmarkApp {
     fn toast(&mut self, ctx: &egui::Context) -> Option<Action> {
         let now = ctx.input(|i| i.time);
         let bottom = if self.shows_selection_bar() { -84.0 } else { -24.0 };
-        let glass = self.glass;
         let t = self.toast.as_mut()?;
         if t.started == 0.0 {
             t.started = now;
@@ -3447,7 +3445,7 @@ impl BookmarkApp {
             .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, bottom))
             .interactable(has_undo)
             .show(ctx, |ui| {
-                settings_ui::floating_frame(bg, glass, 8).inner_margin(Margin::symmetric(16, 8)).show(ui, |ui| {
+                settings_ui::floating_frame(bg, 8).inner_margin(Margin::symmetric(16, 8)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add(
                             egui::Label::new(RichText::new(message).size(13.5).color(fg))
@@ -3543,9 +3541,8 @@ impl BookmarkApp {
 }
 
 impl eframe::App for BookmarkApp {
-    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
-        self.update_backdrop(frame);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -3557,8 +3554,7 @@ impl eframe::App for BookmarkApp {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        // Nothing behind the sidebar when the Windows backdrop has to show through it.
-        if self.backdrop { [0.0; 4] } else { theme::p().app_bg.to_normalized_gamma_f32() }
+        theme::p().app_bg.to_normalized_gamma_f32()
     }
 }
 
@@ -3589,8 +3585,17 @@ impl BookmarkApp {
             theme::ThemeChoice::Dark => true,
         };
         if self.applied_dark != Some(dark) {
-            theme::apply_style(&ctx, dark, self.glass);
+            theme::apply_style(&ctx, dark);
             self.applied_dark = Some(dark);
+        }
+        if self.applied_theme != Some(self.theme_choice) {
+            // The title bar is drawn by Windows, which has to be told about a theme of the app's own.
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(match self.theme_choice {
+                theme::ThemeChoice::System => egui::SystemTheme::SystemDefault,
+                theme::ThemeChoice::Light => egui::SystemTheme::Light,
+                theme::ThemeChoice::Dark => egui::SystemTheme::Dark,
+            }));
+            self.applied_theme = Some(self.theme_choice);
         }
         if std::mem::take(&mut self.leave_search)
             && let Some(id) = ctx.memory(|m| m.focused())
@@ -3608,16 +3613,12 @@ impl BookmarkApp {
         self.poll_page_words(&ctx);
         self.poll_second_copy(&ctx);
 
-        // Enough colour of its own to stay readable over any desktop.
-        let see = if dark { 0.45 } else { 0.4 };
-        let sidebar_fill =
-            if self.backdrop { theme::p().sidebar_bg.gamma_multiply(see) } else { theme::p().sidebar_bg };
         egui::Panel::left("sidebar")
             .exact_size(250.0)
             .resizable(false)
             .frame(
                 Frame::new()
-                    .fill(sidebar_fill)
+                    .fill(theme::p().sidebar_bg)
                     .inner_margin(Margin { left: 10, right: 10, top: 18, bottom: 8 })
                     .stroke(Stroke::new(1.0, theme::p().border)),
             )

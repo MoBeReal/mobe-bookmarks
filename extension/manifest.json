@@ -1,11 +1,11 @@
 {
   "manifest_version": 3,
   "name": "MoBe Bookmarks",
-  "version": "0.14.0",
-  "description": "Save the page you're on to MoBe Bookmarks, and search your bookmarks.",
+  "version": "0.15.0",
+  "description": "Save pages, quotes and notes to MoBe Bookmarks, and search your bookmarks.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxDQLzeJLG3tXYLPz0rDWc8Shk/JZfgAAPRADQ7Vt93uGILyGuIWbHU/LYuoQ8Z7HMuJeswC3BcOrmKkecy6C3RWN1Dj5F6qVdHBloThKxOzlViEuO+mAggGmBWfmWqxF2rUqV3KAf/tb6PMfjs9U7i/U3fUv32QQBCT4N2/XGbl3K/NeNwI3WPJkajZnisKJz15PsiQ7hu1L3fdtdp/d5vnokO0pJoitOS5Utrps9+ddpgjaXXOxnMoAhNhWqxi2KTCffaV7/61xn03BrmNzoc9Gc8MZFa0v2hJWwAIwZ6fCGoNhyYZGVboSQi/juFBNEOLXlF3i0WnmlYcffk0UNwIDAQAB",
   "minimum_chrome_version": "116",
-  "permissions": ["nativeMessaging", "contextMenus", "tabs", "storage"],
+  "permissions": ["nativeMessaging", "contextMenus", "tabs", "storage", "activeTab", "scripting"],
   "background": { "service_worker": "background.js" },
   "omnibox": { "keyword": "mobe" },
   "action": {
@@ -22,6 +22,10 @@
     "search": {
       "suggested_key": { "default": "Alt+Shift+F" },
       "description": "Search your bookmarks"
+    },
+    "note": {
+      "suggested_key": { "default": "Alt+Shift+Q" },
+      "description": "Write a note, or save the selected text"
     },
     "reading-list": {
       "suggested_key": { "default": "Alt+Shift+R" },

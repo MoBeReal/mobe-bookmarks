@@ -310,7 +310,6 @@ impl BookmarkApp {
                     let folder = second.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
                     let _ = self.db.set_setting(backups::SECOND_FOLDER, &folder);
                     self.second_copy.start(&self.db);
-                    crate::glass::started(&self.db);
                     self.load_new_broken();
                     self.tidy_offline();
                     self.view = View::All;

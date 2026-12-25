@@ -22,6 +22,8 @@ const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 pub const LAST_SAVED_SETTING: &str = "browser_saved";
 /// Folder chosen the last time something was saved from the browser.
 const LAST_FOLDER_SETTING: &str = "browser_folder";
+/// Collections chosen for the last note written in the browser (ids, with commas).
+const NOTE_COLLECTIONS_SETTING: &str = "browser_note_collections";
 
 /// Reads one message. `Ok(None)` when the browser closed the connection.
 pub fn read_message(input: &mut impl Read) -> io::Result<Option<Value>> {
@@ -75,6 +77,7 @@ pub fn handle(db: &mut Db, request: &Value) -> Value {
         "lookup" => lookup(db, request),
         "info" => info(db, request),
         "save" => save(db, request),
+        "save_note" => save_note(db, request),
         "quick_save" => quick_save(db, request),
         "trash" => trash(db, request),
         "tabs_info" => tabs_info(db, request),
@@ -169,8 +172,15 @@ fn info(db: &Db, request: &Value) -> Answer {
             "notes": b.notes,
             "read_later": b.read_state != ReadState::None,
             "added_at": b.added_at,
+            "collections": lib.collections.iter().filter(|c| c.contains(b.id)).map(|c| c.id).collect::<Vec<_>>(),
         })
     });
+    let collections: Vec<Value> =
+        lib.collections.iter().map(|c| json!({ "id": c.id, "name": c.name, "color": c.color })).collect();
+    let note_collections: Vec<Id> = db
+        .setting(NOTE_COLLECTIONS_SETTING)
+        .map(|s| s.split(',').filter_map(|id| id.parse().ok()).filter(|id| lib.collection(*id).is_some()).collect())
+        .unwrap_or_default();
     let suggested: Vec<String> = crate::suggest::tags(&lib, url, str_field(request, "title"))
         .into_iter()
         .filter_map(|id| lib.tag(id))
@@ -187,6 +197,8 @@ fn info(db: &Db, request: &Value) -> Answer {
         "last_folder": last_folder,
         "bookmark": bookmark,
         "suggested": suggested,
+        "collections": collections,
+        "note_collections": note_collections,
     }))
 }
 
@@ -215,6 +227,40 @@ fn tag_ids(db: &Db, lib: &Library, names: &[String]) -> Result<Vec<Id>, String> 
     Ok(ids)
 }
 
+/// The collections chosen in the save window. None if it didn't say (an older extension).
+fn chosen_collections(lib: &Library, request: &Value) -> Result<Option<Vec<Id>>, String> {
+    let Some(list) = request.get("collections").and_then(Value::as_array) else { return Ok(None) };
+    let ids: Vec<Id> = list.iter().filter_map(Value::as_i64).collect();
+    if ids.iter().any(|id| lib.collection(*id).is_none()) {
+        return Err("That collection no longer exists. Close this window and try again.".into());
+    }
+    Ok(Some(ids))
+}
+
+/// Puts a bookmark or note in exactly these collections, and in the new one if a name was
+/// given for it. Returns the names of the collections it is in.
+fn set_collections(db: &mut Db, request: &Value, id: Id, mut chosen: Vec<Id>) -> Result<Vec<String>, String> {
+    let lib = db.load().map_err(db_err)?;
+    let name = str_field(request, "new_collection");
+    if !name.is_empty() {
+        // One with this name is used rather than making a second.
+        let same = lib.collections.iter().find(|c| c.name.to_lowercase() == name.to_lowercase());
+        chosen.push(match same {
+            Some(c) => c.id,
+            None => db.add_collection(name, "", lib.collections.len() % theme::TAG_COLOR_COUNT, &[]).map_err(db_err)?,
+        });
+    }
+    for c in lib.collections.iter().filter(|c| c.contains(id) && !chosen.contains(&c.id)) {
+        let items: Vec<_> = c.items.iter().filter(|i| i.bookmark != Some(id)).cloned().collect();
+        db.set_collection_items(c.id, &items).map_err(db_err)?;
+    }
+    for c in &chosen {
+        db.add_to_collection(*c, &[id]).map_err(db_err)?;
+    }
+    let lib = db.load().map_err(db_err)?;
+    Ok(lib.collections.iter().filter(|c| c.contains(id)).map(|c| c.name.clone()).collect())
+}
+
 /// Saves a page from the save window: new, or changes to a saved one.
 fn save(db: &mut Db, request: &Value) -> Answer {
     let url = url_field(request)?;
@@ -225,6 +271,7 @@ fn save(db: &mut Db, request: &Value) -> Answer {
     {
         return Err("That folder no longer exists. Close this window and try again.".into());
     }
+    let collections = chosen_collections(&lib, request)?;
     let new_folder = str_field(request, "new_folder");
     if !new_folder.is_empty() {
         folder = Some(db.add_folder(folder, new_folder).map_err(db_err)?);
@@ -264,11 +311,61 @@ fn save(db: &mut Db, request: &Value) -> Answer {
         }
         None => db.add_bookmark(&input).map_err(db_err)?,
     };
+    let collections = match collections {
+        Some(chosen) => set_collections(db, request, id, chosen)?,
+        None => Vec::new(),
+    };
     let _ = db.set_setting(LAST_FOLDER_SETTING, &folder.map(|f| f.to_string()).unwrap_or_default());
     let lib = db.load().map_err(db_err)?;
     let folder = folder_name(&lib, folder);
     remember_save(db, &format!("Saved from your browser: {title}"));
-    Ok(json!({ "ok": true, "id": id, "updated": existing.is_some(), "folder": folder }))
+    Ok(json!({ "ok": true, "id": id, "updated": existing.is_some(), "folder": folder, "collections": collections }))
+}
+
+/// Saves a note written in the browser, and the text that was selected on the page as a quote.
+fn save_note(db: &mut Db, request: &Value) -> Answer {
+    let quote = str_field(request, "quote");
+    let text = str_field(request, "text");
+    if quote.is_empty() && text.is_empty() {
+        return Err("Write something first.".into());
+    }
+    let lib = db.load().map_err(db_err)?;
+    let collections = chosen_collections(&lib, request)?.unwrap_or_default();
+    let input = BookmarkInput {
+        folder_id: None,
+        title: String::new(),
+        url: String::new(),
+        notes: note_text(quote, text, str_field(request, "page_title"), str_field(request, "page_url")),
+        read_state: ReadState::None,
+        tag_ids: Vec::new(),
+    };
+    let id = db.add_bookmark(&input).map_err(db_err)?;
+    let names = set_collections(db, request, id, collections)?;
+    // The next note starts with the same ones, for collecting several things in a row.
+    let lib = db.load().map_err(db_err)?;
+    let ids: Vec<String> = lib.collections.iter().filter(|c| c.contains(id)).map(|c| c.id.to_string()).collect();
+    let _ = db.set_setting(NOTE_COLLECTIONS_SETTING, &ids.join(","));
+    let what = if quote.is_empty() { "Note" } else { "Quote" };
+    let place = if names.is_empty() { String::new() } else { format!(" in {}", names.join(", ")) };
+    remember_save(db, &format!("{what} saved{place} from your browser"));
+    Ok(json!({ "ok": true, "id": id, "collections": names }))
+}
+
+/// The quote, then the user's own words, then the page. Its address comes last, on a line of
+/// its own, where `Bookmark::source` finds it.
+fn note_text(quote: &str, text: &str, page_title: &str, page_url: &str) -> String {
+    let mut parts = Vec::new();
+    if !quote.is_empty() {
+        parts.push(format!("\u{201C}{quote}\u{201D}"));
+    }
+    if !text.is_empty() {
+        parts.push(text.to_string());
+    }
+    if db::is_supported_url(page_url) {
+        let title = if page_title.is_empty() { db::domain_of(page_url) } else { page_title.to_string() };
+        parts.push(format!("\u{2014} {title}\n{page_url}"));
+    }
+    parts.join("\n\n")
 }
 
 /// Right-click "Save link" / "Add to reading list": saves to Unsorted without asking anything.
@@ -505,6 +602,76 @@ mod tests {
         assert_eq!(handle(&mut db, &json!({"cmd": "trash", "id": id}))["ok"], true);
         assert_eq!(handle(&mut db, &json!({"cmd": "lookup", "url": url}))["saved"], false);
         assert_eq!(db.load().unwrap().trash_bookmarks.len(), 1);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn collections_when_saving() {
+        let (mut db, path) = temp_db("collections");
+        let trip = db.add_collection("Trip", "", 2, &[]).unwrap();
+        let url = "https://example.com/";
+        let page = |extra: Value| {
+            let mut m = json!({"cmd": "save", "url": url, "title": "A page"});
+            m.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            m
+        };
+        let saved = handle(&mut db, &page(json!({"collections": [trip], "new_collection": "Ideas"})));
+        assert_eq!(saved["collections"], json!(["Ideas", "Trip"]), "{saved}");
+        let info = handle(&mut db, &json!({"cmd": "info", "url": url}));
+        assert_eq!(info["collections"].as_array().unwrap().len(), 2);
+        assert_eq!(info["bookmark"]["collections"].as_array().unwrap().len(), 2);
+
+        // An extension that doesn't know about collections leaves them alone.
+        handle(&mut db, &page(json!({"title": "Renamed"})));
+        let id = db.load().unwrap().bookmarks[0].id;
+        assert!(db.load().unwrap().collections.iter().all(|c| c.contains(id)));
+
+        // Taken out of one; the name of an existing one doesn't make a second.
+        let ideas = db.load().unwrap().collections.iter().find(|c| c.name == "Ideas").unwrap().id;
+        let saved = handle(&mut db, &page(json!({"collections": [ideas], "new_collection": "IDEAS"})));
+        assert_eq!(saved["collections"], json!(["Ideas"]));
+        let lib = db.load().unwrap();
+        assert_eq!((lib.collections.len(), lib.collection(ideas).unwrap().items.len()), (2, 1));
+
+        let gone = handle(&mut db, &json!({"cmd": "save", "url": "https://b.example/", "collections": [999]}));
+        assert!(gone["error"].as_str().unwrap().contains("no longer exists"));
+        assert_eq!(db.load().unwrap().bookmarks.len(), 1, "nothing half saved");
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn quotes_and_notes() {
+        let (mut db, path) = temp_db("notes");
+        let trip = db.add_collection("Trip", "", 0, &[]).unwrap();
+        let url = "https://example.com/a?b=1#c";
+        let saved = handle(
+            &mut db,
+            &json!({"cmd": "save_note", "quote": " First.\nSecond. ", "text": "Mine", "page_title": "A page",
+                    "page_url": url, "collections": [trip]}),
+        );
+        assert_eq!(saved["collections"], json!(["Trip"]), "{saved}");
+        let lib = db.load().unwrap();
+        let note = &lib.notes[0];
+        assert_eq!(note.notes, format!("\u{201C}First.\nSecond.\u{201D}\n\nMine\n\n\u{2014} A page\n{url}"));
+        assert_eq!(note.source(), Some(url));
+        assert!(note.text_without_source().ends_with("Mine\n\n\u{2014} A page"));
+        assert_eq!(note.name(), "\u{201C}First.");
+        assert!(lib.collection(trip).unwrap().contains(note.id));
+        assert!(db.setting(LAST_SAVED_SETTING).unwrap().ends_with("\tQuote saved in Trip from your browser"));
+        // The page itself isn't saved by this, and the next note starts in the same collection.
+        let info = handle(&mut db, &json!({"cmd": "info", "url": url}));
+        assert_eq!(info["bookmark"], Value::Null);
+        assert_eq!(info["note_collections"], json!([trip]));
+
+        // A plain note, not in a collection.
+        handle(&mut db, &json!({"cmd": "save_note", "text": "Just a thought", "page_url": "chrome://x"}));
+        let lib = db.load().unwrap();
+        let note = lib.notes.iter().find(|n| n.notes == "Just a thought").unwrap();
+        assert_eq!((note.source(), note.text_without_source()), (None, "Just a thought"));
+        assert_eq!(handle(&mut db, &json!({"cmd": "info", "url": url}))["note_collections"], json!([]));
+        assert_eq!(handle(&mut db, &json!({"cmd": "save_note", "text": " "}))["ok"], false);
         drop(db);
         let _ = std::fs::remove_file(path);
     }

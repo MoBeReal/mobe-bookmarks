@@ -16,6 +16,12 @@
     <div id="results-note" class="results-note"></div>
   </section>
 
+  <!-- What to save: the page, or a note -->
+  <nav id="modes" class="modes" hidden>
+    <button id="mode-page" type="button">Page</button>
+    <button id="mode-note" type="button">Note</button>
+  </nav>
+
   <!-- Shown while asking the app -->
   <section id="loading" class="state"><div class="spinner"></div></section>
 
@@ -51,6 +57,15 @@
 
     <div id="suggested" class="suggested" hidden></div>
 
+    <div id="page-collections" hidden>
+      <span class="label">Collections</span>
+      <div class="collections field">
+        <span class="chips"></span>
+        <select aria-label="Add to a collection"></select>
+      </div>
+      <input class="new-collection field" type="text" placeholder="New collection name" aria-label="New collection name" hidden>
+    </div>
+
     <button id="notes-btn" class="link notes-btn" type="button">+ Add a note</button>
     <div id="notes-row" hidden>
       <label class="label" for="notes">Note</label>
@@ -72,6 +87,43 @@
       <button id="save" class="button primary" type="submit">Save</button>
     </footer>
     <button class="link all-tabs-btn" type="button" hidden></button>
+  </form>
+
+  <!-- A note, or the text selected on the page -->
+  <form id="note-form" class="state" hidden autocomplete="off">
+    <div id="quote-row" hidden>
+      <div class="label-row">
+        <span class="label">Selected text</span>
+        <button id="no-quote" class="link" type="button">Leave out</button>
+      </div>
+      <blockquote id="quote" class="quote"></blockquote>
+    </div>
+
+    <label id="note-label" class="label" for="note-text">Note</label>
+    <textarea id="note-text" class="field" rows="5"></textarea>
+
+    <div id="note-collections" hidden>
+      <span class="label">Collections</span>
+      <div class="collections field">
+        <span class="chips"></span>
+        <select aria-label="Add to a collection"></select>
+      </div>
+      <input class="new-collection field" type="text" placeholder="New collection name" aria-label="New collection name" hidden>
+    </div>
+
+    <label id="note-page-row" class="check">
+      <input id="note-page" type="checkbox">
+      <span class="box"></span>
+      <span class="name">Add a link to this page</span>
+    </label>
+
+    <div id="note-error" class="error" hidden></div>
+
+    <footer class="buttons">
+      <span class="spacer"></span>
+      <button id="note-cancel" class="button" type="button">Cancel</button>
+      <button id="note-save" class="button primary" type="submit">Save note</button>
+    </footer>
   </form>
 
   <!-- Save all tabs -->

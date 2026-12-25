@@ -46,7 +46,7 @@ body {
 }
 [hidden] { display: none !important; }
 
-.state { padding: 16px 18px 16px; }
+.state { padding: 12px 18px 14px; }
 
 /* ---- search ---- */
 .search-bar { padding: 12px 18px 0; }
@@ -70,8 +70,23 @@ body {
 .results-note { color: var(--text-3); font-size: 11.5px; padding: 6px 8px 0; }
 .results-note.error-text { color: var(--danger); }
 
+/* ---- page or note ---- */
+.modes { display: flex; gap: 2px; margin: 12px 18px 0; padding: 3px; border-radius: 9px; background: var(--field); }
+.modes button {
+  flex: 1; border: 0; border-radius: 7px; padding: 4px 10px; cursor: pointer;
+  background: none; color: var(--text-2); font: inherit; font-weight: 500;
+}
+.modes button:hover { color: var(--text); }
+.modes button[aria-pressed="true"] { background: var(--bg); color: var(--text); font-weight: 600; box-shadow: 0 1px 2px rgb(0 0 0 / .14); }
+.modes button:focus-visible { outline: 2px solid var(--accent); }
+.searching .modes { display: none; }
+.quote {
+  margin: 0; padding: 6px 12px; max-height: 130px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  border-left: 3px solid var(--accent); border-radius: 0 8px 8px 0; background: var(--field);
+}
+
 /* ---- header ---- */
-.head { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
 .site-icon {
   width: 34px; height: 34px; flex: none; padding: 7px;
   border-radius: 8px; background: var(--field);
@@ -127,8 +142,19 @@ textarea.field { resize: vertical; min-height: 56px; }
 .suggested .chip { border: 0; padding: 1px 9px; cursor: pointer; font-family: inherit; }
 .suggested .chip:hover { filter: brightness(.95); }
 
+/* ---- collections ---- */
+.collections { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding: 4px 6px; min-height: 34px; }
+.collections:focus-within { border-color: var(--accent); }
+.collections .chips { display: contents; }
+.collections .chip { border-radius: 6px; max-width: 100%; }
+.collections select {
+  flex: 1; min-width: 110px; border: 0; outline: none; background: var(--field); color: var(--text-2);
+  font: inherit; padding: 3px 2px; cursor: pointer;
+}
+.new-collection { margin-top: 6px; }
+
 /* ---- checkbox ---- */
-.check { display: flex; align-items: center; gap: 8px; margin-top: 14px; cursor: pointer; user-select: none; }
+.check { display: flex; align-items: center; gap: 8px; margin-top: 11px; cursor: pointer; user-select: none; }
 .check input { position: absolute; opacity: 0; pointer-events: none; }
 .check .box {
   width: 16px; height: 16px; border-radius: 4px; flex: none;
@@ -142,7 +168,7 @@ textarea.field { resize: vertical; min-height: 56px; }
 .check input:focus-visible + .box { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* ---- buttons ---- */
-.buttons { display: flex; gap: 8px; margin-top: 16px; }
+.buttons { display: flex; gap: 8px; margin-top: 13px; }
 .spacer { flex: 1; }
 .button {
   border: 0; border-radius: 8px; padding: 7px 14px; cursor: pointer;

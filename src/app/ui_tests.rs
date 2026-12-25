@@ -359,20 +359,19 @@ fn reading_list_by_age() {
     }
 }
 
-/// Draws every dialog and the selection bar, with glass on and off.
+/// Draws every dialog and the selection bar, in both themes.
 #[test]
 fn draws_everything() {
     let mut b = Bench::new("draw", 30);
-    for glass in [true, false] {
-        b.app.glass = glass;
-        b.app.applied_dark = None;
+    for theme in [theme::ThemeChoice::Light, theme::ThemeChoice::Dark] {
+        b.app.theme_choice = theme;
         b.app.selected = vec![1, 2, 3];
         b.app.notify("Hello");
         b.frame(vec![]);
         b.frame(vec![]);
         let ctx = b.ctx.clone();
         b.app.db.add_search("Pages", "page").unwrap();
-        let tag = b.app.db.add_tag(&format!("tag {glass}"), 1).unwrap();
+        let tag = b.app.db.add_tag(&format!("tag {}", theme.key()), 1).unwrap();
         b.app.reload();
         b.app.search = "page 1".into();
         let actions = [

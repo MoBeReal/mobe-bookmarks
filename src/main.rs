@@ -2,7 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
-use mobe_bookmarks::{APP_NAME, ICON_PNG, app, database_path, db, glass, updates};
+use mobe_bookmarks::{APP_NAME, ICON_PNG, app, database_path, db, updates};
 
 fn open_database() -> Result<db::Db, String> {
     let path = database_path().map_err(|e| format!("Could not create the data folder: {e}"))?;
@@ -28,20 +28,11 @@ fn main() -> eframe::Result {
 
 fn start() -> eframe::Result {
     match open_database() {
-        Ok(database) => {
-            let path = database.path().to_path_buf();
-            let glass = glass::start(&database);
-            let result = run(database, glass);
-            match result {
-                // It may only be the see-through window that this computer can't do.
-                Err(_) if glass => {
-                    let (database, _) = db::Db::open(&path).map_err(|e| eframe::Error::AppCreation(Box::new(e)))?;
-                    glass::failed(&database);
-                    run(database, false)
-                }
-                r => r,
-            }
-        }
+        Ok(database) => eframe::run_native(
+            APP_NAME,
+            options(),
+            Box::new(move |cc| Ok(Box::new(app::BookmarkApp::new(cc, database)))),
+        ),
         Err(message) => eframe::run_ui_native(APP_NAME, options(), move |ui, _frame| {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.heading("MoBe Bookmarks could not start");
@@ -63,16 +54,4 @@ fn options() -> eframe::NativeOptions {
         persistence_path: database_path().ok().map(|p| p.with_file_name("window.ron")),
         ..Default::default()
     }
-}
-
-fn run(database: db::Db, see_through: bool) -> eframe::Result {
-    let mut options = options();
-    if see_through {
-        glass::see_through(&mut options);
-    }
-    eframe::run_native(
-        APP_NAME,
-        options,
-        Box::new(move |cc| Ok(Box::new(app::BookmarkApp::new(cc, database, see_through)))),
-    )
 }
