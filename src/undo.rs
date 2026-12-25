@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::params;
 
-use crate::db::{Bookmark, Db, Folder, Id, Library, Tag};
+use crate::db::{Bookmark, Db, Folder, Id, Library, SavedSearch, Tag};
 
 /// Something before and after a change. None: it didn't exist.
 type Pair<T> = (Option<T>, Option<T>);
@@ -16,6 +16,7 @@ pub struct Change {
     bookmarks: Vec<Pair<Bookmark>>,
     folders: Vec<Pair<Folder>>,
     tags: Vec<Pair<Tag>>,
+    searches: Vec<Pair<SavedSearch>>,
 }
 
 fn pairs<'a, T: Clone + 'a>(
@@ -78,11 +79,12 @@ impl Change {
                 |a, b| a == b,
             ),
             tags: pairs(before.tags.iter(), after.tags.iter(), |t| t.id, |a, b| a == b),
+            searches: pairs(before.searches.iter(), after.searches.iter(), |s| s.id, |a, b| a == b),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bookmarks.is_empty() && self.folders.is_empty() && self.tags.is_empty()
+        self.bookmarks.is_empty() && self.folders.is_empty() && self.tags.is_empty() && self.searches.is_empty()
     }
 }
 
@@ -123,6 +125,31 @@ impl Db {
                         "UPDATE OR IGNORE tags SET name = ?1, color = ?2 WHERE id = ?3",
                         params![old.name, old.color as i64, old.id],
                     )?;
+                }
+                _ => {}
+            }
+        }
+
+        // ---- saved searches ----
+        for pair in &change.searches {
+            let now = |id: Id| lib.searches.iter().find(|s| s.id == id);
+            match pair {
+                (Some(old), None) => {
+                    let id = now(old.id).is_none().then_some(old.id);
+                    tx.execute(
+                        "INSERT INTO searches (id, name, query) VALUES (?1, ?2, ?3)",
+                        params![id, old.name, old.query],
+                    )?;
+                    same_ids &= id.is_some();
+                }
+                (Some(old), Some(new)) if now(old.id) == Some(new) => {
+                    tx.execute(
+                        "UPDATE searches SET name = ?1, query = ?2 WHERE id = ?3",
+                        params![old.name, old.query, old.id],
+                    )?;
+                }
+                (None, Some(new)) if now(new.id) == Some(new) => {
+                    tx.execute("DELETE FROM searches WHERE id = ?1", [new.id])?;
                 }
                 _ => {}
             }
@@ -285,14 +312,14 @@ mod tests {
     use crate::db::{BookmarkInput, LinkStatus, ReadState};
 
     /// Everything that can be compared, in a fixed order.
-    fn picture(db: &Db) -> (Vec<Bookmark>, Vec<Folder>, Vec<Tag>) {
+    fn picture(db: &Db) -> (Vec<Bookmark>, Vec<Folder>, Vec<Tag>, Vec<SavedSearch>) {
         let lib = db.load().unwrap();
         let mut b: Vec<Bookmark> = lib.bookmarks.into_iter().chain(lib.trash_bookmarks).collect();
         b.iter_mut().for_each(|b| b.tag_ids.sort());
         b.sort_by_key(|b| b.id);
         let mut f: Vec<Folder> = lib.folders.into_iter().chain(lib.trash_folders).collect();
         f.sort_by_key(|f| f.id);
-        (b, f, lib.tags)
+        (b, f, lib.tags, lib.searches)
     }
 
     fn sample_db(name: &str) -> (Db, std::path::PathBuf) {
@@ -326,6 +353,9 @@ mod tests {
             detail: "Moved".into(),
         };
         db.save_link_results(&[moved_link]).unwrap();
+        let search = db.add_search("Rust games", "rust tag:games").unwrap();
+        let tag_ids: Vec<Id> = lib.tags.iter().map(|t| t.id).collect();
+        let all: &[Id] = &lib.bookmarks.iter().map(|b| b.id).collect::<Vec<_>>();
         type Step<'a> = (&'a str, Box<dyn Fn(&mut Db) + 'a>);
         let i = &ids;
         let steps: Vec<Step> = vec![
@@ -339,7 +369,22 @@ mod tests {
                 }),
             ),
             ("tag name", Box::new(move |db| db.update_tag(used.id, "Zzz", 3).unwrap())),
+            ("tags merged", Box::new(move |db| db.merge_tags(&tag_ids, used.id).unwrap())),
+            (
+                "tag taken off",
+                Box::new(move |db| {
+                    db.remove_tag_from(all, used.id).unwrap();
+                }),
+            ),
             ("tag gone", Box::new(move |db| db.delete_tag(used.id).unwrap())),
+            (
+                "search",
+                Box::new(move |db| {
+                    db.add_search("New", "is:unread").unwrap();
+                }),
+            ),
+            ("search changed", Box::new(move |db| db.update_search(search, "Other", "x").unwrap())),
+            ("search gone", Box::new(move |db| db.delete_search(search).unwrap())),
             (
                 "new folder",
                 Box::new(move |db| {

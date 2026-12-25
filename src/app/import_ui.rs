@@ -298,7 +298,14 @@ impl BookmarkApp {
                 tag_colors: Some(&st.tag_colors),
             };
             self.backup_before(crate::backups::Reason::BeforeImport);
-            if let Some(report) = self.change(|db| db.import(&selected, &opts)) {
+            let searches =
+                if source.kind == SourceKind::Json { importer::json_searches(&source.path) } else { Vec::new() };
+            let imported = self.change(|db| {
+                let report = db.import(&selected, &opts)?;
+                db.import_searches(&searches)?;
+                Ok(report)
+            });
+            if let Some(report) = imported {
                 let mut msg = format!("Imported {}", items(&source, report.added));
                 if report.duplicates > 0 {
                     msg += &format!("  ·  {} already saved", thousands(report.duplicates));

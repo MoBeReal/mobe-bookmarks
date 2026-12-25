@@ -152,12 +152,17 @@ pub fn to_json(lib: &Library, scope: Scope) -> String {
         .iter()
         .map(|t| json!({ "name": t.name, "color": crate::theme::TAG_NAMES[t.color % crate::theme::TAG_COLOR_COUNT] }))
         .collect();
+    let searches: Vec<Value> = match scope {
+        Scope::All => lib.searches.iter().map(|s| json!({ "name": s.name, "search": s.query })).collect(),
+        Scope::Folder(_) => Vec::new(),
+    };
     let doc = json!({
         "exported_by": "MoBe Bookmarks",
         "format": 1,
         "exported_at": Local::now().to_rfc3339(),
         "bookmark_count": count(lib, scope),
         "tags": tags,
+        "searches": searches,
         "folders": folders,
         "unsorted": loose,
     });
@@ -193,6 +198,7 @@ mod tests {
         let old = &lib.bookmarks[1];
         let copy = format!("https://web.archive.org/web/2020/{}", old.url);
         db.use_archived(&[(old.id, copy, "copy".into())]).unwrap();
+        db.add_search("To read", "is:unread \"rust\"").unwrap();
         db.load().unwrap()
     }
 
@@ -238,8 +244,12 @@ mod tests {
         let refs: Vec<&crate::importer::Root> = roots.iter().collect();
         let opts = crate::db::ImportOptions { container: None, skip_duplicates: true, tag_colors: Some(&colors) };
         let r = db.import(&refs, &opts).unwrap();
+        for _ in 0..2 {
+            db.import_searches(&crate::importer::json_searches(&file)).unwrap();
+        }
         assert_eq!(r.added, lib.bookmarks.len());
         let back = db.load().unwrap();
+        assert_eq!(back.searches, lib.searches, "saved searches too, once each");
         assert_eq!(back.bookmarks.iter().filter(|b| b.folder_id.is_none()).count(), 1, "crates.io stays unsorted");
         let q = back.bookmarks.iter().find(|b| b.title.starts_with("Q&A")).unwrap();
         assert_eq!(q.notes, "a note");

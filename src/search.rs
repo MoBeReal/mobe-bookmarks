@@ -1,10 +1,15 @@
 //! The search box: words in any order, "exact phrases", -exclusions, and filters such as
-//! `tag:gaming`, `folder:news`, `site:cbc.ca`, `title:`, `note:` and `is:broken`.
+//! `tag:gaming`, `folder:news`, `site:cbc.ca`, `title:`, `note:`, `page:` and `is:broken`.
 //! Capitals and accents don't matter ("cafe" finds "Café").
+//!
+//! Words are also looked for in the text of the offline copies, where they have to be at the
+//! start of a word. Leaving out (`-word`) doesn't look there: one mention somewhere in a long
+//! article shouldn't hide it. `-page:word` does.
 
 use std::collections::HashMap;
 
 use crate::db::{Bookmark, Id, Library, LinkStatus, ReadState};
+use crate::pagetext::Pages;
 
 /// What `is:` accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +23,7 @@ enum State {
     Read,
     Unsorted,
     Untagged,
+    Offline,
 }
 
 /// The first name of each state is the one shown in the help.
@@ -35,14 +41,17 @@ const STATES: &[(&str, State)] = &[
     ("read", State::Read),
     ("unsorted", State::Unsorted),
     ("untagged", State::Untagged),
+    ("offline", State::Offline),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Test {
-    /// In the title, address, notes or a tag.
+    /// In the title, address, notes, a tag or the offline copy.
     Anywhere(String),
     Title(String),
     Note(String),
+    /// In the text of the offline copy.
+    Page(String),
     Tag(String),
     Folder(String),
     Site(String),
@@ -166,12 +175,16 @@ fn parse(text: &str) -> Vec<Term> {
     for (exclude, quoted, piece) in pieces(&text) {
         let filter = if quoted { None } else { piece.split_once(':') };
         let test = match filter {
-            Some(("tag" | "folder" | "site" | "title" | "note" | "notes" | "is" | "added", "" | "<" | ">")) => continue, // still typing
+            Some((
+                "tag" | "folder" | "site" | "title" | "note" | "notes" | "page" | "is" | "added",
+                "" | "<" | ">",
+            )) => continue, // still typing
             Some(("tag", v)) => Test::Tag(v.into()),
             Some(("folder", v)) => Test::Folder(v.into()),
             Some(("site", v)) => Test::Site(v.trim_start_matches("www.").into()),
             Some(("title", v)) => Test::Title(v.into()),
             Some(("note" | "notes", v)) => Test::Note(v.into()),
+            Some(("page", v)) => Test::Page(v.into()),
             Some(("added", v)) => Test::Added(parse_added(v)),
             Some(("is", v)) => {
                 // A complete name first, else the start of one ("is:bro" while typing).
@@ -187,36 +200,88 @@ fn parse(text: &str) -> Vec<Term> {
     terms
 }
 
-/// The bookmarks that match every part of `text`.
-pub fn run<'a>(lib: &'a Library, text: &str) -> Vec<&'a Bookmark> {
-    let terms = parse(text);
-    if terms.is_empty() {
-        return lib.bookmarks.iter().collect();
+/// A bookmark that was found.
+pub struct Hit<'a> {
+    pub bookmark: &'a Bookmark,
+    /// Words that are only in the text of its offline copy; None if that wasn't needed.
+    pub in_page: Option<String>,
+}
+
+/// A bookmark in the form it is searched in.
+struct Row<'a> {
+    bookmark: &'a Bookmark,
+    title: String,
+    url: String,
+    notes: String,
+}
+
+/// A library made ready for searching; worth keeping to run several searches.
+pub struct Index<'a> {
+    rows: Vec<Row<'a>>,
+    tags: HashMap<Id, String>,
+    folders: HashMap<Id, String>,
+}
+
+impl<'a> Index<'a> {
+    pub fn new(lib: &'a Library) -> Self {
+        Index {
+            rows: lib
+                .bookmarks
+                .iter()
+                .map(|b| Row { bookmark: b, title: fold(&b.title), url: fold(&b.url), notes: fold(&b.notes) })
+                .collect(),
+            tags: lib.tags.iter().map(|t| (t.id, fold(&t.name))).collect(),
+            folders: lib.folders.iter().map(|f| (f.id, fold(&lib.folder_path(f.id)))).collect(),
+        }
     }
-    let tags: HashMap<Id, String> = lib.tags.iter().map(|t| (t.id, fold(&t.name))).collect();
-    let folders: HashMap<Id, String> = lib.folders.iter().map(|f| (f.id, fold(&lib.folder_path(f.id)))).collect();
-    lib.bookmarks
-        .iter()
-        .filter(|b| {
-            let title = fold(&b.title);
-            let url = fold(&b.url);
-            let notes = fold(&b.notes);
-            let tagged = |v: &str| b.tag_ids.iter().any(|t| tags.get(t).is_some_and(|n| n.contains(v)));
-            terms.iter().all(|t| {
-                let hit = match &t.test {
-                    Test::Anywhere(v) => title.contains(v) || url.contains(v) || notes.contains(v) || tagged(v),
-                    Test::Title(v) => title.contains(v),
-                    Test::Note(v) => notes.contains(v),
-                    Test::Tag(v) => tagged(v),
-                    Test::Folder(v) => b.folder_id.and_then(|f| folders.get(&f)).is_some_and(|p| p.contains(v)),
-                    Test::Site(v) => fold(&b.domain()).contains(v),
-                    Test::Added(range) => range.is_some_and(|r| r.contains(b.added_at)),
-                    Test::Is(state) => state.is_some_and(|s| is(b, s)),
-                };
-                hit != t.exclude
-            })
-        })
-        .collect()
+
+    /// The bookmarks that match every part of `text`.
+    pub fn find(&self, text: &str, pages: &Pages) -> Vec<Hit<'a>> {
+        let terms = parse(text);
+        self.rows.iter().filter_map(|row| self.test(row, &terms, pages)).collect()
+    }
+
+    fn test(&self, row: &Row<'a>, terms: &[Term], pages: &Pages) -> Option<Hit<'a>> {
+        let b = row.bookmark;
+        // A copy of the address the bookmark had before it was edited doesn't count.
+        let page = pages.get(&b.id).filter(|p| b.is_page(&p.url));
+        let on_page = |v: &str| page.is_some_and(|p| p.contains(v));
+        let tagged = |v: &str| b.tag_ids.iter().any(|t| self.tags.get(t).is_some_and(|n| n.contains(v)));
+        let mut in_page = None;
+        for t in terms {
+            let hit = match &t.test {
+                Test::Anywhere(v) => {
+                    if row.title.contains(v) || row.url.contains(v) || row.notes.contains(v) || tagged(v) {
+                        true
+                    } else if !t.exclude && on_page(v) {
+                        in_page.get_or_insert_with(|| v.clone());
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Test::Page(v) => {
+                    let hit = on_page(v);
+                    if hit && !t.exclude {
+                        in_page.get_or_insert_with(|| v.clone());
+                    }
+                    hit
+                }
+                Test::Title(v) => row.title.contains(v),
+                Test::Note(v) => row.notes.contains(v),
+                Test::Tag(v) => tagged(v),
+                Test::Folder(v) => b.folder_id.and_then(|f| self.folders.get(&f)).is_some_and(|p| p.contains(v)),
+                Test::Site(v) => fold(&b.domain()).contains(v),
+                Test::Added(range) => range.is_some_and(|r| r.contains(b.added_at)),
+                Test::Is(Some(State::Offline)) => page.is_some(),
+                Test::Is(state) => state.is_some_and(|s| is(b, s)),
+            };
+            if hit == t.exclude {
+                return None;
+            }
+        }
+        Some(Hit { bookmark: b, in_page })
+    }
 }
 
 fn is(b: &Bookmark, state: State) -> bool {
@@ -230,6 +295,7 @@ fn is(b: &Bookmark, state: State) -> bool {
         State::Read => b.read_state == ReadState::Read,
         State::Unsorted => b.folder_id.is_none(),
         State::Untagged => b.tag_ids.is_empty(),
+        State::Offline => false, // answered from the copies
     }
 }
 
@@ -239,7 +305,8 @@ pub const HELP: &str = "Words can be in any order. You can also use:\n\
     -word     leave out what matches\n\
     tag:gaming     folder:news     site:cbc.ca\n\
     title:word     note:word\n\
-    is:unread     is:read     is:unsorted     is:untagged\n\
+    page:word     only in the text of offline copies\n\
+    is:unread     is:read     is:unsorted     is:untagged     is:offline\n\
     is:broken     is:moved     is:working     is:unchecked\n\
     added:week     added:30d     added:>6m  (longer ago)\n\
     Names with spaces need quotes: tag:\"to try\"";
@@ -248,6 +315,7 @@ pub const HELP: &str = "Words can be in any order. You can also use:\n\
 mod tests {
     use super::*;
     use crate::db::{BookmarkInput, Db};
+    use crate::pagetext::PageText;
 
     #[test]
     fn finds_words_phrases_and_filters() {
@@ -277,7 +345,7 @@ mod tests {
         db.mark_links_ok(&[c]).unwrap();
         let lib = db.load().unwrap();
         let find = |q: &str| {
-            let mut ids: Vec<Id> = run(&lib, q).iter().map(|b| b.id).collect();
+            let mut ids: Vec<Id> = Index::new(&lib).find(q, &Pages::new()).iter().map(|h| h.bookmark.id).collect();
             ids.sort();
             ids
         };
@@ -314,6 +382,29 @@ mod tests {
         assert_eq!(find("rust tag:"), [a, b], "an unfinished filter changes nothing");
         assert_eq!(find("https://a.example"), [a], "addresses aren't filters");
         assert_eq!(find("\"rust ga"), [b], "an unfinished quote");
+
+        // In offline copies.
+        let mut pages = Pages::from([
+            (a, PageText::new("https://a.example/x", "Un moteur de jeu, le café en plus")),
+            (c, PageText::new("https://c.example/game", "Du beurre et des ferrugineux")),
+        ]);
+        let index = Index::new(&lib);
+        let found = |q: &str, pages: &Pages| -> Vec<(Id, Option<String>)> {
+            let mut v: Vec<_> = index.find(q, pages).into_iter().map(|h| (h.bookmark.id, h.in_page)).collect();
+            v.sort();
+            v
+        };
+        let word = |w: &str| Some(w.to_string());
+        assert_eq!(found("cafe", &pages), [(a, word("cafe")), (b, None)], "found in the notes, or only on the page");
+        assert_eq!(found("rust jeu", &pages), [(a, word("jeu"))], "one word in the title, the other on the page");
+        assert_eq!(found("rug", &pages), [], "not in the middle of a word");
+        assert_eq!(found("rust -moteur", &pages), [(a, None), (b, None)], "leaving out doesn't look on the page");
+        assert_eq!(found("rust -page:moteur", &pages), [(b, None)]);
+        assert_eq!(found("page:\"moteur de\"", &pages), [(a, word("moteur de"))]);
+        assert_eq!(found("is:offline", &pages), [(a, None), (c, None)]);
+        assert_eq!(found("page:", &pages).len(), 3, "still typing");
+        pages.get_mut(&a).unwrap().url = "https://a.example/before".into();
+        assert_eq!(found("moteur", &pages), [], "a copy of another address");
         drop(db);
         let _ = std::fs::remove_file(path);
     }

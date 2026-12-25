@@ -22,7 +22,9 @@ mod import_ui;
 mod links_ui;
 mod offline_ui;
 mod rescue_ui;
+mod searches_ui;
 mod settings_ui;
+mod tags_ui;
 mod trash_ui;
 mod update_ui;
 use import_ui::ImportState;
@@ -254,6 +256,13 @@ enum Dialog {
         /// An optional second choice, shown as a plain button (e.g. "Keep bookmarks").
         alt: Option<(String, DeleteTarget)>,
     },
+    /// Merge the tags `from` into another one.
+    MergeTags {
+        into: Id,
+        from: Vec<Id>,
+        error: Option<String>,
+    },
+    Search(searches_ui::SearchForm),
     Import(Box<ImportState>),
     Backups(Box<backup_ui::BackupsState>),
     Browser(Box<browser_ui::BrowserState>),
@@ -318,6 +327,7 @@ enum Action {
     SetReadState(Vec<Id>, ReadState),
     Move(Vec<Id>, Option<Id>),
     TagMany(Vec<Id>, Id),
+    UntagMany(Vec<Id>, Id),
     MoveFolder(Id, Option<Id>),
     AskMerge {
         target: Id,
@@ -336,6 +346,11 @@ enum Action {
     NewTag,
     EditTag(Id),
     AskDeleteTag(Id),
+    AskMergeTags(Id),
+    RunSearch(Id),
+    SaveSearch,
+    EditSearch(Id),
+    DeleteSearch(Id),
     ToggleExpanded(Id),
     OpenImport,
     OpenSettings,
@@ -389,6 +404,8 @@ const UNDO_STEPS: usize = 100;
 #[derive(PartialEq, Eq)]
 struct ListKey {
     revision: u64,
+    /// Of the offline copies' text.
+    words: u64,
     view: View,
     search: String,
     sort: Sort,
@@ -401,7 +418,7 @@ struct ListKey {
 
 const ROW_HEIGHT: f32 = 56.0;
 const ROW_GAP: f32 = 2.0;
-const DAY_HEIGHT: f32 = 26.0;
+const HEADING_HEIGHT: f32 = 26.0;
 
 /// The bookmarks in the list and where each one goes, so only those in view are drawn.
 #[derive(Default)]
@@ -409,8 +426,10 @@ struct ListData {
     ids: Vec<Id>,
     /// Top of each row.
     tops: Vec<f32>,
-    /// Day headings in "Recently added": (top, day, how many bookmarks).
-    days: Vec<(f32, String, usize)>,
+    /// Headings, such as the days in "Recently added": (top, text, how many bookmarks).
+    headings: Vec<(f32, String, usize)>,
+    /// For bookmarks found by the text of their offline copy: what it says there.
+    snippets: HashMap<Id, String>,
     height: f32,
 }
 
@@ -493,6 +512,8 @@ pub struct BookmarkApp {
     show_icons: bool,
     logo: Option<egui::TextureHandle>,
     updates: update_ui::Updates,
+    page_words: searches_ui::PageWords,
+    search_counts: RefCell<searches_ui::SearchCounts>,
     /// Copies the backups to a second folder, if one was chosen.
     second_copy: crate::backups::SecondCopy,
     /// The window's place when it was last neither minimized nor closed (see `save`).
@@ -526,6 +547,7 @@ impl BookmarkApp {
         browser_ui::watch_database(cc.egui_ctx.clone(), app.db.path().to_path_buf());
         // Keep the extension's files and the helper up to date with this version.
         std::thread::spawn(crate::browsers::refresh_if_connected);
+        app.note_version();
         app.daily_update_check(&cc.egui_ctx);
         if let Some(e) = backup_error {
             app.notify_error(e);
@@ -598,6 +620,8 @@ impl BookmarkApp {
             show_icons,
             logo: load_logo(ctx),
             updates,
+            page_words: searches_ui::PageWords { stale: true, ..Default::default() },
+            search_counts: RefCell::new(None),
             second_copy: Default::default(),
             window_place: None,
             db_version: 0,
@@ -771,6 +795,7 @@ impl BookmarkApp {
                 }
                 // Clean-ups move offline copies between bookmarks.
                 self.offline = self.db.offline_copies().unwrap_or_default();
+                self.page_words.stale = true;
             }
             Err(e) => self.notify_error(format!("Could not undo: {e}")),
         }
@@ -784,6 +809,7 @@ impl BookmarkApp {
     fn list(&self) -> Rc<ListData> {
         let key = ListKey {
             revision: self.revision,
+            words: self.page_words.revision,
             view: self.view,
             search: self.search.trim().to_string(),
             sort: self.sort,
@@ -798,24 +824,34 @@ impl BookmarkApp {
         {
             return data.clone();
         }
-        let list = self.visible_bookmarks();
+        let (list, in_page) = self.visible_bookmarks();
         let searching = !key.search.is_empty();
         let by_day = self.view == View::Recent && !searching;
         let grouped = self.view == View::Duplicates && !searching;
         let mut data = ListData::default();
         let mut last = String::new();
         for b in list {
+            if let Some(words) = in_page.get(&b.id) {
+                if data.snippets.is_empty() {
+                    // They come after the others, under a heading.
+                    data.height += if data.ids.is_empty() { 0.0 } else { 10.0 };
+                    data.headings.push((data.height, "In the text of offline copies".into(), in_page.len()));
+                    data.height += HEADING_HEIGHT;
+                }
+                let snippet = self.page_words.pages.get(&b.id).and_then(|p| p.snippet(words));
+                data.snippets.insert(b.id, snippet.unwrap_or_default());
+            }
             if by_day {
                 let day = day_label(b.added_at);
                 if day != last {
                     if !last.is_empty() {
                         data.height += 10.0;
                     }
-                    data.days.push((data.height, day.clone(), 0));
-                    data.height += DAY_HEIGHT;
+                    data.headings.push((data.height, day.clone(), 0));
+                    data.height += HEADING_HEIGHT;
                     last = day;
                 }
-                if let Some(d) = data.days.last_mut() {
+                if let Some(d) = data.headings.last_mut() {
                     d.2 += 1;
                 }
             } else if grouped {
@@ -835,9 +871,20 @@ impl BookmarkApp {
         data
     }
 
-    fn visible_bookmarks(&self) -> Vec<&Bookmark> {
+    /// The bookmarks to show, in order. When searching, also those that were found only by the
+    /// text of their offline copy (they come last), with the words found there.
+    fn visible_bookmarks(&self) -> (Vec<&Bookmark>, HashMap<Id, String>) {
+        let mut in_page = HashMap::new();
         let mut list: Vec<&Bookmark> = if !self.search.trim().is_empty() {
-            crate::search::run(&self.lib, &self.search)
+            let hits = crate::search::Index::new(&self.lib).find(&self.search, &self.page_words.pages);
+            hits.into_iter()
+                .map(|h| {
+                    if let Some(words) = h.in_page {
+                        in_page.insert(h.bookmark.id, words);
+                    }
+                    h.bookmark
+                })
+                .collect()
         } else {
             match self.view {
                 View::All => self.lib.bookmarks.iter().collect(),
@@ -846,7 +893,7 @@ impl BookmarkApp {
                     let since = self.recent.since();
                     let mut list: Vec<&Bookmark> = self.lib.bookmarks.iter().filter(|b| b.added_at >= since).collect();
                     list.sort_by(|a, b| b.added_at.cmp(&a.added_at).then(b.id.cmp(&a.id)));
-                    return list;
+                    return (list, in_page);
                 }
                 View::Unsorted => self.lib.bookmarks.iter().filter(|b| b.folder_id.is_none()).collect(),
                 View::ReadLater => self
@@ -889,14 +936,14 @@ impl BookmarkApp {
                         _ => 2,
                     };
                     list.sort_by_key(|b| (rank(b.link_status), b.title.to_lowercase()));
-                    return list;
+                    return (list, in_page);
                 }
                 View::Duplicates => {
                     // Keep each group of copies together, oldest first.
                     let ids: HashSet<Id> = self.lib.duplicate_groups().into_values().flatten().collect();
                     let mut list: Vec<&Bookmark> = self.lib.bookmarks.iter().filter(|b| ids.contains(&b.id)).collect();
                     list.sort_by_cached_key(|b| (db::url_key(&b.url), b.added_at, b.id));
-                    return list;
+                    return (list, in_page);
                 }
             }
         };
@@ -911,12 +958,14 @@ impl BookmarkApp {
                 })
             }
         }
-        list
+        // Within each part, the order stays as sorted.
+        list.sort_by_key(|b| in_page.contains_key(&b.id));
+        (list, in_page)
     }
 
     fn view_title(&self) -> String {
         if !self.search.trim().is_empty() {
-            return "Search results".into();
+            return self.current_search().map_or("Search results".into(), |s| s.name.clone());
         }
         match self.view {
             View::All => "All bookmarks".into(),
@@ -1004,6 +1053,7 @@ impl BookmarkApp {
             .auto_shrink([false, false])
             .max_height((ui.available_height() - footer_h).max(60.0))
             .show(ui, |ui| {
+                self.search_rows(ui, actions);
                 let top_ok = self.accepts(drag.as_deref(), DropTarget::TopLevel);
                 let label = if top_ok { "Folders  \u{2014}  drop here for top level" } else { "Folders" };
                 let header = widgets::section_header(ui, label, Some("New folder"), top_ok);
@@ -1043,6 +1093,9 @@ impl BookmarkApp {
                             r.context_menu(|ui| {
                                 if ui.button("Edit tag…").clicked() {
                                     actions.push(Action::EditTag(tag.id));
+                                }
+                                if self.lib.tags.len() > 1 && ui.button("Merge with other tags…").clicked() {
+                                    actions.push(Action::AskMergeTags(tag.id));
                                 }
                                 if ui.button("Delete tag…").clicked() {
                                     actions.push(Action::AskDeleteTag(tag.id));
@@ -1236,8 +1289,12 @@ impl BookmarkApp {
         ui.horizontal(|ui| {
             let button_w = 150.0;
             let w = (ui.available_width() - button_w - 12.0).max(200.0);
-            let search =
-                widgets::text_field(ui, &mut self.search, "🔍  Search titles, links, notes and tags   (Ctrl+F)", w);
+            let search = widgets::text_field(
+                ui,
+                &mut self.search,
+                "🔍  Search titles, links, notes, tags and offline copies   (Ctrl+F)",
+                w,
+            );
             if self.focus_search {
                 search.request_focus();
                 self.focus_search = false;
@@ -1326,6 +1383,15 @@ impl BookmarkApp {
                 ui.label(RichText::new(sub).size(13.0).color(theme::p().text_2));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !self.search.trim().is_empty() && self.current_search().is_none() {
+                    if widgets::ghost_button(ui, "Save search…")
+                        .on_hover_text("Keep it in the sidebar, to run it again with a click")
+                        .clicked()
+                    {
+                        actions.push(Action::SaveSearch);
+                    }
+                    ui.add_space(4.0);
+                }
                 let in_trash = self.view == View::Trash && self.search.trim().is_empty();
                 let trash_has_items = !self.lib.trash_bookmarks.is_empty() || !self.lib.trash_folders.is_empty();
                 if in_trash && trash_has_items && widgets::ghost_button(ui, "Empty Trash…").clicked() {
@@ -1485,12 +1551,12 @@ impl BookmarkApp {
             let row =
                 |i: usize| Rect::from_min_size(origin + Vec2::new(0.0, data.tops[i]), Vec2::new(width, ROW_HEIGHT));
             if let Some(i) = scroll_to {
-                // The first row brings its day heading along.
+                // The first row brings its heading along.
                 let r = if i == 0 { row(i).with_min_y(origin.y) } else { row(i) };
                 ui.scroll_to_rect(r.expand2(Vec2::new(0.0, 4.0)), None);
             }
-            for (top, day, n) in &data.days {
-                if top + DAY_HEIGHT < viewport.min.y || *top > viewport.max.y {
+            for (top, day, n) in &data.headings {
+                if top + HEADING_HEIGHT < viewport.min.y || *top > viewport.max.y {
                     continue;
                 }
                 let day = widgets::text_galley(ui, day, theme::semibold(13.0), theme::p().text);
@@ -1507,7 +1573,7 @@ impl BookmarkApp {
                     break;
                 }
                 if let Some(b) = self.lib.bookmark(data.ids[i]) {
-                    self.bookmark_row(ui, row(i), b, actions);
+                    self.bookmark_row(ui, row(i), b, data.snippets.get(&b.id), actions);
                 }
             }
         });
@@ -1581,7 +1647,8 @@ impl BookmarkApp {
         });
     }
 
-    fn bookmark_row(&self, ui: &mut Ui, rect: Rect, b: &Bookmark, actions: &mut Vec<Action>) {
+    /// `snippet`: what the offline copy says, for a bookmark found by that.
+    fn bookmark_row(&self, ui: &mut Ui, rect: Rect, b: &Bookmark, snippet: Option<&String>, actions: &mut Vec<Action>) {
         // The id follows the bookmark, not its place in the list, so scrolling doesn't mix them up.
         let resp = ui.interact(rect, egui::Id::unique(("bookmark", b.id)), Sense::click_and_drag());
         let selected = self.selected.contains(&b.id);
@@ -1733,6 +1800,9 @@ impl BookmarkApp {
         let title_color = if being_dragged { theme::p().text_3 } else { theme::p().text };
         let title = widgets::truncated(ui, &b.title, FontId::proportional(14.5), title_color, text_w);
         let mut second = domain.clone();
+        if let Some(snippet) = snippet {
+            second = format!("{second}   ·   {snippet}");
+        }
         let show_folder =
             !matches!(self.view, View::Folder(id) if b.folder_id == Some(id)) || !self.search.trim().is_empty();
         if show_folder && let Some(f) = b.folder_id {
@@ -1897,6 +1967,9 @@ impl BookmarkApp {
                 }
             });
         }
+        if !self.tags_on(ids).is_empty() {
+            ui.menu_button(format!("Remove a tag from {n}"), |ui| self.untag_menu(ui, ids, actions));
+        }
         if ui.button(format!("Put {n} in a new folder…")).clicked() {
             actions.push(Action::AskMerge { target: ids[0], dragged: ids[1..].to_vec() });
         }
@@ -1985,6 +2058,9 @@ impl BookmarkApp {
             }
         }
         ui.menu_button("Move to", |ui| self.move_to_menu(ui, &[b.id], Some(b.folder_id), actions));
+        if !self.tags_on(&[b.id]).is_empty() {
+            ui.menu_button("Remove tag", |ui| self.untag_menu(ui, &[b.id], actions));
+        }
         ui.separator();
         if ui.button(if copy { "Update offline copy" } else { "Save offline copy" }).clicked() {
             actions.push(Action::SaveOffline(vec![b.id]));
@@ -2083,6 +2159,21 @@ impl BookmarkApp {
                     self.notify_done(format!("Tagged \u{201C}{name}\u{201D}  ·  {}", count_label(ids.len())));
                 }
             }
+            Action::UntagMany(ids, tag) => self.untag(&ids, tag),
+            Action::AskMergeTags(into) => {
+                self.dialog = Some(Dialog::MergeTags { into, from: Vec::new(), error: None });
+            }
+            Action::RunSearch(id) => {
+                if let Some(s) = self.lib.searches.iter().find(|s| s.id == id) {
+                    self.search = s.query.clone();
+                    self.selected.clear();
+                    self.anchor = None;
+                    self.scroll_top = true;
+                }
+            }
+            Action::SaveSearch => self.ask_search_name(),
+            Action::EditSearch(id) => self.edit_search(id),
+            Action::DeleteSearch(id) => self.delete_search(id),
             Action::MoveFolder(id, parent) => {
                 let ok = self.lib.folder(id).is_some() && parent.is_none_or(|p| !self.lib.descendants(id).contains(&p));
                 if ok && self.change(|db| db.move_folder(id, parent)).is_some() {
@@ -2486,7 +2577,7 @@ impl BookmarkApp {
                 }
             }
             Action::OpenUpdates => {
-                self.updates_opened();
+                self.updates_opened(ctx);
                 self.dialog = Some(Dialog::Updates);
             }
             Action::OpenBrowser => {
@@ -2518,6 +2609,8 @@ impl BookmarkApp {
             Dialog::Bookmark(_) => "bookmark",
             Dialog::Folder { .. } => "folder",
             Dialog::Tag { .. } => "tag",
+            Dialog::MergeTags { .. } => "merge_tags",
+            Dialog::Search(_) => "search",
             Dialog::Confirm { .. } => "confirm",
             Dialog::Import(_) => "import",
             Dialog::Merge { .. } => "merge",
@@ -2541,6 +2634,8 @@ impl BookmarkApp {
                 Dialog::Confirm { title, message, confirm, target, alt } => {
                     self.confirm_dialog(ui, title, message, confirm, *target, alt.clone())
                 }
+                Dialog::MergeTags { into, from, error } => self.merge_tags_dialog(ui, into, from, error),
+                Dialog::Search(form) => self.search_dialog(ui, form),
                 Dialog::Import(st) => self.import_dialog(ui, st),
                 // Scrolls if the window is too low for all of it.
                 Dialog::Backups(st) => {
@@ -2865,7 +2960,13 @@ impl BookmarkApp {
                 return false;
             }
             if self.lib.tags.iter().any(|t| Some(t.id) != id && t.name.eq_ignore_ascii_case(n)) {
-                *error = Some("A tag with this name already exists.".into());
+                *error = Some(if id.is_some() {
+                    "A tag with this name already exists. To make them one, right-click a tag and pick \
+                     \u{201C}Merge with other tags\u{201D}."
+                        .into()
+                } else {
+                    "A tag with this name already exists.".into()
+                });
                 return false;
             }
             let saved = self.change(|db| match id {
@@ -2909,16 +3010,7 @@ impl BookmarkApp {
         widgets::field_label(ui, "Folder name");
         let r = widgets::text_field(ui, name, "e.g. Recipes", 400.0);
         if *focus_first {
-            r.request_focus();
-            // Select the suggested name so typing replaces it.
-            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), r.id) {
-                let range = egui::text::CCursorRange::two(
-                    egui::text::CCursor::new(0),
-                    egui::text::CCursor::new(name.chars().count()),
-                );
-                state.cursor.set_char_range(Some(range));
-                state.store(ui.ctx(), r.id);
-            }
+            focus_and_select(ui, &r, name);
             *focus_first = false;
         }
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -2958,6 +3050,7 @@ impl BookmarkApp {
     fn merge_copies(&mut self, groups: &[(Id, Vec<Id>)]) {
         if let Some(n) = self.change(|db| db.merge_copies(groups)) {
             self.offline = self.db.offline_copies().unwrap_or_default();
+            self.page_words.stale = true;
             self.notify_done(if n == 1 {
                 "1 extra copy moved to Trash".to_string()
             } else {
@@ -3280,9 +3373,10 @@ impl BookmarkApp {
         self.poll_checker(&ctx);
         self.poll_icons(&ctx);
         self.check_outside_changes();
-        self.poll_updates();
+        self.poll_updates(&ctx);
         self.poll_weekly_check(&ctx);
         self.poll_offline(&ctx);
+        self.poll_page_words(&ctx);
         self.poll_second_copy(&ctx);
 
         // Enough colour of its own to stay readable over any desktop.
@@ -3333,6 +3427,17 @@ fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
         pixels,
         egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
     ))
+}
+
+/// Puts the keyboard in a text field with its suggested text selected, so typing replaces it.
+fn focus_and_select(ui: &Ui, field: &egui::Response, text: &str) {
+    field.request_focus();
+    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), field.id) {
+        let range =
+            egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+        state.cursor.set_char_range(Some(range));
+        state.store(ui.ctx(), field.id);
+    }
 }
 
 /// "1 bookmark" / "12 bookmarks".

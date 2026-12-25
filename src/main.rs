@@ -2,7 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
-use mobe_bookmarks::{APP_NAME, ICON_PNG, app, database_path, db, glass};
+use mobe_bookmarks::{APP_NAME, ICON_PNG, app, database_path, db, glass, updates};
 
 fn open_database() -> Result<db::Db, String> {
     let path = database_path().map_err(|e| format!("Could not create the data folder: {e}"))?;
@@ -20,6 +20,13 @@ fn main() -> eframe::Result {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
+    let result = start();
+    // The window is closed and everything is saved: the new version can take over.
+    updates::restart_if_asked();
+    result
+}
+
+fn start() -> eframe::Result {
     match open_database() {
         Ok(database) => {
             let path = database.path().to_path_buf();

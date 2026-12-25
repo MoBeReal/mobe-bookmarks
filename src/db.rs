@@ -145,6 +145,15 @@ pub struct Tag {
     pub color: usize,
 }
 
+/// A search kept under a name, to run again with a click.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedSearch {
+    pub id: Id,
+    pub name: String,
+    /// What was typed in the search box.
+    pub query: String,
+}
+
 /// Everything the UI needs, loaded in one go.
 #[derive(Default)]
 pub struct Library {
@@ -152,6 +161,7 @@ pub struct Library {
     pub folders: Vec<Folder>,
     pub bookmarks: Vec<Bookmark>,
     pub tags: Vec<Tag>,
+    pub searches: Vec<SavedSearch>,
     /// Everything in the Trash.
     pub trash_folders: Vec<Folder>,
     pub trash_bookmarks: Vec<Bookmark>,
@@ -440,6 +450,16 @@ fn migrate(conn: &Connection) -> rusqlite::Result<bool> {
              PRAGMA user_version = 6;
              COMMIT;",
         )?;
+        version = 6;
+    }
+    if version < 7 {
+        // Version 7 (app 0.13) adds saved searches.
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE searches (id INTEGER PRIMARY KEY, name TEXT NOT NULL, query TEXT NOT NULL);
+             PRAGMA user_version = 7;
+             COMMIT;",
+        )?;
     }
     Ok(fresh)
 }
@@ -498,6 +518,13 @@ impl Db {
             .query_map([], |r| Ok(Tag { id: r.get(0)?, name: r.get(1)?, color: r.get::<_, i64>(2)? as usize }))?
             .collect::<Result<Vec<_>, _>>()?;
 
+        let mut searches = self
+            .conn
+            .prepare("SELECT id, name, query FROM searches")?
+            .query_map([], |r| Ok(SavedSearch { id: r.get(0)?, name: r.get(1)?, query: r.get(2)? }))?
+            .collect::<Result<Vec<_>, _>>()?;
+        searches.sort_by_cached_key(|s| (s.name.to_lowercase(), s.id));
+
         let mut tag_map: HashMap<Id, Vec<Id>> = HashMap::new();
         {
             let mut stmt = self.conn.prepare("SELECT bookmark_id, tag_id FROM bookmark_tags")?;
@@ -546,7 +573,7 @@ impl Db {
         let (trash_bookmarks, bookmarks): (Vec<Bookmark>, Vec<Bookmark>) =
             bookmarks.into_iter().partition(|b: &Bookmark| b.deleted_at.is_some());
         let index = bookmarks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-        Ok(Library { folders, bookmarks, tags, trash_folders, trash_bookmarks, index })
+        Ok(Library { folders, bookmarks, tags, searches, trash_folders, trash_bookmarks, index })
     }
 
     // ---- bookmarks ------------------------------------------------------
@@ -643,6 +670,17 @@ impl Db {
                 "INSERT OR IGNORE INTO bookmark_tags (bookmark_id, tag_id) VALUES (?1, ?2)",
                 params![id, tag],
             )?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Takes a tag off several bookmarks. Returns how many had it.
+    pub fn remove_tag_from(&mut self, ids: &[Id], tag: Id) -> rusqlite::Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut n = 0;
+        for id in ids {
+            n += tx.execute("DELETE FROM bookmark_tags WHERE bookmark_id = ?1 AND tag_id = ?2", [id, &tag])?;
         }
         tx.commit()?;
         Ok(n)
@@ -1066,6 +1104,50 @@ impl Db {
 
     pub fn delete_tag(&self, id: Id) -> rusqlite::Result<()> {
         self.conn.execute("DELETE FROM tags WHERE id = ?1", [id]).map(|_| ())
+    }
+
+    /// Gives `into` to every bookmark that has one of the tags `from` (in the Trash too), then
+    /// deletes those tags.
+    pub fn merge_tags(&mut self, from: &[Id], into: Id) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        for tag in from.iter().filter(|t| **t != into) {
+            tx.execute(
+                "INSERT OR IGNORE INTO bookmark_tags (bookmark_id, tag_id)
+                 SELECT bookmark_id, ?1 FROM bookmark_tags WHERE tag_id = ?2",
+                [into, *tag],
+            )?;
+            tx.execute("DELETE FROM tags WHERE id = ?1", [tag])?;
+        }
+        tx.commit()
+    }
+
+    // ---- saved searches ---------------------------------------------------
+
+    pub fn add_search(&self, name: &str, query: &str) -> rusqlite::Result<Id> {
+        self.conn.execute("INSERT INTO searches (name, query) VALUES (?1, ?2)", [name, query])?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn update_search(&self, id: Id, name: &str, query: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute("UPDATE searches SET name = ?1, query = ?2 WHERE id = ?3", params![name, query, id])
+            .map(|_| ())
+    }
+
+    pub fn delete_search(&self, id: Id) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM searches WHERE id = ?1", [id]).map(|_| ())
+    }
+
+    /// Adds the (name, query) pairs that aren't saved yet (from a JSON export).
+    pub fn import_searches(&self, searches: &[(String, String)]) -> rusqlite::Result<()> {
+        for (name, query) in searches {
+            self.conn.execute(
+                "INSERT INTO searches (name, query) SELECT ?1, ?2
+                 WHERE NOT EXISTS (SELECT 1 FROM searches WHERE query = ?2)",
+                [name, query],
+            )?;
+        }
+        Ok(())
     }
 
     // ---- import ---------------------------------------------------------

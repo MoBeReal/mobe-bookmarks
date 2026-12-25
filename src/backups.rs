@@ -1,7 +1,8 @@
 //! Automatic copies of the database, kept in a "Backups" folder next to it.
 //!
 //! A backup is made once a day when the app starts, before each import, before the Trash is
-//! emptied or a folder is deleted forever, before restoring a backup, and on request.
+//! emptied or a folder is deleted forever, before restoring a backup or installing an update, and
+//! on request.
 //! The newest `KEEP_DAILY` daily backups are kept, and the newest `KEEP_OTHERS` of the rest.
 //! They are counted apart, so a day with many deletes or imports never pushes out the daily ones.
 //!
@@ -48,6 +49,7 @@ pub enum Reason {
     BeforeImport,
     BeforeDeletingForever,
     BeforeRestore,
+    BeforeUpdate,
     Manual,
 }
 
@@ -58,6 +60,7 @@ impl Reason {
             Reason::BeforeImport => "before-import",
             Reason::BeforeDeletingForever => "before-deleting",
             Reason::BeforeRestore => "before-restore",
+            Reason::BeforeUpdate => "before-update",
             Reason::Manual => "manual",
         }
     }
@@ -69,6 +72,7 @@ fn label(slug: &str) -> String {
         "before-import" => "Before an import",
         "before-deleting" => "Before deleting for good",
         "before-restore" => "Before restoring a backup",
+        "before-update" => "Before an update",
         "manual" => "Made by you",
         other => other,
     }

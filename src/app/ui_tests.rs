@@ -362,7 +362,20 @@ fn draws_everything() {
         b.frame(vec![]);
         b.frame(vec![]);
         let ctx = b.ctx.clone();
-        for action in [Action::OpenSettings, Action::AddBookmark, Action::OpenBackups, Action::OpenUpdates] {
+        b.app.db.add_search("Pages", "page").unwrap();
+        let tag = b.app.db.add_tag(&format!("tag {glass}"), 1).unwrap();
+        b.app.reload();
+        b.app.search = "page 1".into();
+        let actions = [
+            Action::OpenSettings,
+            Action::AddBookmark,
+            Action::OpenBackups,
+            Action::OpenUpdates,
+            Action::AskMergeTags(tag),
+            Action::SaveSearch,
+            Action::EditSearch(1),
+        ];
+        for action in actions {
             b.app.apply(&ctx, action);
             b.frame(vec![]);
             b.frame(vec![]);
@@ -478,4 +491,206 @@ fn minimized_windows_keep_their_place() {
     store.0.insert(WINDOW_KEY.into(), minimized.into());
     assert_eq!(keep_window_place(&mut store, place).as_deref(), Some("good"));
     assert_eq!(store.0[WINDOW_KEY], "good");
+}
+
+#[test]
+fn tidying_up_tags() {
+    let mut b = Bench::new("tags", 6);
+    let ctx = b.ctx.clone();
+    let [game, games, other] = ["game", "games", "other"].map(|n| b.app.db.add_tag(n, 0).unwrap());
+    b.app.db.add_tag_to(&[1, 2], game).unwrap();
+    b.app.db.add_tag_to(&[2, 3, 4], games).unwrap();
+    b.app.db.add_tag_to(&[4], other).unwrap();
+    b.app.db.trash_bookmarks(&[1]).unwrap();
+    b.app.reload();
+    let with = |b: &Bench, t: Id| {
+        let mut v: Vec<Id> = b.app.lib.bookmarks.iter().filter(|x| x.tag_ids.contains(&t)).map(|x| x.id).collect();
+        v.sort();
+        v
+    };
+
+    b.app.apply(&ctx, Action::Show(View::Tag(game)));
+    b.app.apply(&ctx, Action::AskMergeTags(games));
+    b.frame(vec![]);
+    b.frame(vec![]);
+    let Some(Dialog::MergeTags { into, from, .. }) = &mut b.app.dialog else { panic!() };
+    assert_eq!((*into, from.len()), (games, 0));
+    // Choosing the picked tag as the one to keep takes it out of the picked ones.
+    *from = vec![game, games];
+    b.frame(vec![]);
+    let Some(Dialog::MergeTags { from, .. }) = &b.app.dialog else { panic!() };
+    assert_eq!(*from, [game]);
+    b.app.dialog = None;
+    assert!(b.app.merge_tags(&[game], games));
+    assert_eq!(with(&b, games), [2, 3, 4]);
+    assert!(b.app.lib.trash_bookmarks[0].tag_ids.contains(&games), "in the Trash too");
+    assert!(b.app.lib.tag(game).is_none() && b.app.view == View::Tag(games));
+    b.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!((with(&b, game), with(&b, games)), (vec![2], vec![2, 3, 4]));
+    b.key(Key::Y, Modifiers::COMMAND);
+    assert!(b.app.lib.tag(game).is_none());
+
+    // One tag off several bookmarks.
+    let on: Vec<(Id, usize)> = b.app.tags_on(&[3, 4, 5]).iter().map(|(t, n)| (t.id, *n)).collect();
+    assert_eq!(on, [(games, 2), (other, 1)]);
+    b.app.selected = vec![3, 4];
+    b.app.apply(&ctx, Action::UntagMany(vec![3, 4, 5], games));
+    assert_eq!((with(&b, games), with(&b, other)), (vec![2], vec![4]));
+    assert!(b.app.toast.as_ref().unwrap().message.ends_with("2 bookmarks"));
+    assert!(b.app.selected.is_empty(), "nothing stays selected out of sight");
+    b.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(with(&b, games), [2, 3, 4]);
+}
+
+#[test]
+fn saved_searches() {
+    let mut b = Bench::new("searches", 60);
+    let ctx = b.ctx.clone();
+    b.app.search = " page 0001 ".into();
+    b.app.apply(&ctx, Action::SaveSearch);
+    b.frame(vec![]);
+    b.frame(vec![]);
+    // The suggested name is selected: typing replaces it.
+    b.frame(vec![Event::Text("Teens".into())]);
+    b.press(Key::Enter);
+    assert!(b.app.dialog.is_none());
+    let s = b.app.lib.searches[0].clone();
+    assert_eq!((s.name.as_str(), s.query.as_str()), ("Teens", "page 0001"));
+    assert_eq!(b.app.view_title(), "Teens");
+    b.app.apply(&ctx, Action::Show(View::All));
+    b.frame(vec![]);
+    assert_eq!(b.app.search_counts.borrow().as_ref().unwrap().1[&s.id], 11);
+    b.app.apply(&ctx, Action::RunSearch(s.id));
+    assert_eq!(b.app.visible_ids().len(), 11);
+
+    // The same search isn't saved twice.
+    b.app.apply(&ctx, Action::SaveSearch);
+    b.frame(vec![]);
+    b.frame(vec![]);
+    b.press(Key::Enter);
+    let Some(Dialog::Search(form)) = &b.app.dialog else { panic!() };
+    assert!(form.error.as_ref().unwrap().contains("Teens"));
+    b.app.dialog = None;
+
+    // Changing the one that is showing changes the list.
+    b.app.apply(&ctx, Action::EditSearch(s.id));
+    let Some(Dialog::Search(form)) = &mut b.app.dialog else { panic!() };
+    form.query = "page 0002".into();
+    b.frame(vec![]);
+    b.frame(vec![]);
+    b.press(Key::Enter);
+    assert_eq!(b.app.search, "page 0002");
+    b.app.apply(&ctx, Action::DeleteSearch(s.id));
+    assert!(b.app.lib.searches.is_empty() && b.app.view_title() == "Search results");
+    b.app.apply(&ctx, Action::Undo);
+    assert_eq!(b.app.lib.searches[0].query, "page 0002");
+    b.app.apply(&ctx, Action::Undo);
+    assert_eq!(b.app.lib.searches[0], s);
+}
+
+#[test]
+fn searches_in_offline_copies() {
+    let mut b = Bench::new("words", 5);
+    let dir = std::env::temp_dir().join(format!("mobe-ui-words-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    b.app.db.backup_to(&dir.join("bookmarks.db")).unwrap();
+    b.app.db = Db::open(&dir.join("bookmarks.db")).unwrap().0;
+    b.app.reload();
+    let files = crate::offline::folder(b.app.db.path());
+    std::fs::create_dir_all(&files).unwrap();
+    let save = |b: &mut Bench, id: Id, text: &str| {
+        let name = format!("{id}-0000000a.html");
+        std::fs::write(files.join(&name), format!("<body><p>{text}</p></body>")).unwrap();
+        let url = b.app.lib.bookmark(id).unwrap().url.clone();
+        let copy = crate::db::OfflineCopy { url, saved_at: id, file: Some(name), error: None, bytes: 1, manual: true };
+        b.app.record_copy(id, copy);
+    };
+    let wait = |b: &mut Bench, n: usize| {
+        let started = Instant::now();
+        while b.app.page_words.pages.len() != n && started.elapsed().as_secs() < 20 {
+            b.frame(vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(b.app.page_words.pages.len(), n);
+    };
+    save(&mut b, 2, "Le Québec en hiver");
+    save(&mut b, 4, "Un été à Québec");
+    wait(&mut b, 2);
+    b.app.db.rename_folder(5, "Quebec").unwrap();
+    rusqlite::Connection::open(b.app.db.path())
+        .unwrap()
+        .execute("UPDATE bookmarks SET title = 'Quebec', added_at = 1 WHERE id = 5", [])
+        .unwrap();
+    b.app.reload();
+    b.app.search = "quebec".into();
+    b.frame(vec![]);
+    let list = b.app.list();
+    assert_eq!(list.ids, [5, 2, 4], "titles first, though it is the oldest");
+    assert_eq!((list.headings.len(), list.headings[0].2), (1, 2));
+    assert_eq!(list.snippets[&2], "Le Québec en hiver");
+    assert!(list.tops[1] > list.headings[0].0 && list.headings[0].0 > list.tops[0]);
+
+    // The browser helper finds them as well.
+    let (mut other, _) = Db::open(b.app.db.path()).unwrap();
+    let ask = |db: &mut Db| crate::bridge::handle(db, &serde_json::json!({"cmd": "search", "query": "quebec"}));
+    let answer = ask(&mut other);
+    assert_eq!(answer["total"], 3);
+    assert_eq!(answer["results"][0]["in_page"], false);
+    assert_eq!(answer["results"][1]["in_page"], true);
+
+    b.app.delete_offline_copy(2);
+    wait(&mut b, 1);
+    assert_eq!(b.app.visible_ids(), [5, 4]);
+    assert_eq!(ask(&mut other)["total"], 2);
+    drop((b, other));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn installing_an_update() {
+    use crate::updates::Release;
+    let mut b = Bench::new("update", 2);
+    let ctx = b.ctx.clone();
+    let release = Release {
+        version: "99.0.0".into(),
+        notes: "- Faster".into(),
+        page_url: "https://github.com/".into(),
+        download_url: Some("https://github.com/MoBeReal/mobe-bookmarks/releases/download/v99.0.0/a.zip".into()),
+        sha256: Some("0".repeat(64)),
+        size: 10,
+    };
+    assert!(release.is_installable());
+    b.app.updates.newer = Some(release.clone());
+    let start = |b: &mut Bench| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        b.app.updates.installing = Some(update_ui::Installing::new(&release, rx));
+        b.frame(vec![]);
+        b.frame(vec![]);
+        assert!(b.app.updates.installing.is_some());
+        tx
+    };
+    // A failure is shown, and it can be tried again.
+    b.app.apply(&ctx, Action::OpenUpdates);
+    start(&mut b).send(Err("No space".into())).unwrap();
+    b.frame(vec![]);
+    assert!(b.app.updates.installing.is_none() && b.app.updates.installed.is_none());
+    b.frame(vec![]);
+    // The dialog was closed meanwhile: the app stays open, and says what to do.
+    b.app.dialog = None;
+    start(&mut b).send(Ok(())).unwrap();
+    b.frame(vec![]);
+    assert_eq!(b.app.updates.installed.as_deref(), Some("99.0.0"));
+    assert!(b.app.toast.as_ref().unwrap().message.contains("next time"));
+    b.app.apply(&ctx, Action::OpenUpdates);
+    b.frame(vec![]);
+    b.frame(vec![]);
+
+    // The first start of another version says so, once.
+    b.app.db.set_setting("version", "0.1.0").unwrap();
+    b.app.toast = None;
+    b.app.note_version();
+    assert!(b.app.toast.take().unwrap().message.contains(crate::updates::CURRENT));
+    b.app.note_version();
+    assert!(b.app.toast.is_none());
 }
