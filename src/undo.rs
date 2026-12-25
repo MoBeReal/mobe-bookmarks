@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::params;
 
-use crate::db::{Bookmark, Db, Folder, Id, Library, SavedSearch, Tag};
+use crate::db::{Bookmark, Collection, Db, Folder, Id, Library, SavedSearch, Tag, write_items};
 
 /// Something before and after a change. None: it didn't exist.
 type Pair<T> = (Option<T>, Option<T>);
@@ -17,6 +17,7 @@ pub struct Change {
     folders: Vec<Pair<Folder>>,
     tags: Vec<Pair<Tag>>,
     searches: Vec<Pair<SavedSearch>>,
+    collections: Vec<Pair<Collection>>,
 }
 
 fn pairs<'a, T: Clone + 'a>(
@@ -67,8 +68,8 @@ impl Change {
     pub fn between(before: &Library, after: &Library) -> Self {
         Change {
             bookmarks: pairs(
-                before.bookmarks.iter().chain(&before.trash_bookmarks),
-                after.bookmarks.iter().chain(&after.trash_bookmarks),
+                before.items().chain(&before.trash_bookmarks),
+                after.items().chain(&after.trash_bookmarks),
                 |b| b.id,
                 same_bookmark,
             ),
@@ -80,11 +81,21 @@ impl Change {
             ),
             tags: pairs(before.tags.iter(), after.tags.iter(), |t| t.id, |a, b| a == b),
             searches: pairs(before.searches.iter(), after.searches.iter(), |s| s.id, |a, b| a == b),
+            collections: pairs(
+                before.collections.iter().chain(&before.trash_collections),
+                after.collections.iter().chain(&after.trash_collections),
+                |c| c.id,
+                |a, b| a == b,
+            ),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.bookmarks.is_empty() && self.folders.is_empty() && self.tags.is_empty() && self.searches.is_empty()
+        self.bookmarks.is_empty()
+            && self.folders.is_empty()
+            && self.tags.is_empty()
+            && self.searches.is_empty()
+            && self.collections.is_empty()
     }
 }
 
@@ -204,8 +215,7 @@ impl Db {
         }
 
         // ---- bookmarks ----
-        let current: HashMap<Id, &Bookmark> =
-            lib.bookmarks.iter().chain(&lib.trash_bookmarks).map(|b| (b.id, b)).collect();
+        let current: HashMap<Id, &Bookmark> = lib.items().chain(&lib.trash_bookmarks).map(|b| (b.id, b)).collect();
         for pair in &change.bookmarks {
             let (old, new) = match pair {
                 (Some(old), Some(new)) => (old, new),
@@ -268,6 +278,47 @@ impl Db {
             }
         }
 
+        // ---- collections ----
+        for pair in &change.collections {
+            let now = |id: Id| lib.collections.iter().chain(&lib.trash_collections).find(|c| c.id == id);
+            match pair {
+                (Some(old), None) => {
+                    let id = now(old.id).is_none().then_some(old.id);
+                    tx.execute(
+                        "INSERT INTO collections (id, name, about, color, deleted_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![id, old.name, old.about, old.color as i64, old.deleted_at],
+                    )?;
+                    write_items(&tx, tx.last_insert_rowid(), &old.items)?;
+                    same_ids &= id.is_some();
+                }
+                (Some(old), Some(new)) => {
+                    let Some(now) = now(old.id) else { continue };
+                    if (&old.name, &old.about, old.color) != (&new.name, &new.about, new.color)
+                        && (&now.name, &now.about, now.color) == (&new.name, &new.about, new.color)
+                    {
+                        tx.execute(
+                            "UPDATE collections SET name = ?1, about = ?2, color = ?3 WHERE id = ?4",
+                            params![old.name, old.about, old.color as i64, old.id],
+                        )?;
+                    }
+                    if old.deleted_at != new.deleted_at && now.deleted_at == new.deleted_at {
+                        tx.execute(
+                            "UPDATE collections SET deleted_at = ?1 WHERE id = ?2",
+                            params![old.deleted_at, old.id],
+                        )?;
+                    }
+                    if old.items != new.items && now.items == new.items {
+                        write_items(&tx, old.id, &old.items)?;
+                    }
+                }
+                // Only what was put together goes; what is in it stays.
+                (None, Some(new)) if now(new.id) == Some(new) => {
+                    tx.execute("DELETE FROM collections WHERE id = ?1", [new.id])?;
+                }
+                _ => {}
+            }
+        }
+
         // ---- what the change created ----
         // Folders go if nothing is left in them, inner ones first; those that still hold what went
         // to the Trash just now go there too. If anything else was put in one, it stays.
@@ -309,17 +360,20 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{BookmarkInput, LinkStatus, ReadState};
+    use crate::db::{BookmarkInput, CollectionItem, LinkStatus, ReadState};
 
     /// Everything that can be compared, in a fixed order.
-    fn picture(db: &Db) -> (Vec<Bookmark>, Vec<Folder>, Vec<Tag>, Vec<SavedSearch>) {
+    #[allow(clippy::type_complexity)]
+    fn picture(db: &Db) -> (Vec<Bookmark>, Vec<Folder>, Vec<Tag>, Vec<SavedSearch>, Vec<Collection>) {
         let lib = db.load().unwrap();
-        let mut b: Vec<Bookmark> = lib.bookmarks.into_iter().chain(lib.trash_bookmarks).collect();
+        let mut b: Vec<Bookmark> = lib.bookmarks.into_iter().chain(lib.notes).chain(lib.trash_bookmarks).collect();
         b.iter_mut().for_each(|b| b.tag_ids.sort());
         b.sort_by_key(|b| b.id);
         let mut f: Vec<Folder> = lib.folders.into_iter().chain(lib.trash_folders).collect();
         f.sort_by_key(|f| f.id);
-        (b, f, lib.tags, lib.searches)
+        let mut c: Vec<Collection> = lib.collections.into_iter().chain(lib.trash_collections).collect();
+        c.sort_by_key(|c| c.id);
+        (b, f, lib.tags, lib.searches, c)
     }
 
     fn sample_db(name: &str) -> (Db, std::path::PathBuf) {
@@ -354,6 +408,11 @@ mod tests {
         };
         db.save_link_results(&[moved_link]).unwrap();
         let search = db.add_search("Rust games", "rust tag:games").unwrap();
+        let collection = db.add_collection("Winter", "About", 2, &ids[..2]).unwrap();
+        let turned: Vec<CollectionItem> = [Some(ids[1]), None, Some(ids[0])]
+            .map(|bookmark| CollectionItem { bookmark, text: "words".into() })
+            .to_vec();
+        let turned = &turned;
         let tag_ids: Vec<Id> = lib.tags.iter().map(|t| t.id).collect();
         let all: &[Id] = &lib.bookmarks.iter().map(|b| b.id).collect::<Vec<_>>();
         type Step<'a> = (&'a str, Box<dyn Fn(&mut Db) + 'a>);
@@ -385,6 +444,21 @@ mod tests {
             ),
             ("search changed", Box::new(move |db| db.update_search(search, "Other", "x").unwrap())),
             ("search gone", Box::new(move |db| db.delete_search(search).unwrap())),
+            (
+                "collection",
+                Box::new(move |db| {
+                    db.add_collection("New", "", 0, i).unwrap();
+                }),
+            ),
+            (
+                "added to collection",
+                Box::new(move |db| {
+                    db.add_to_collection(collection, i).unwrap();
+                }),
+            ),
+            ("collection arranged", Box::new(move |db| db.set_collection_items(collection, turned).unwrap())),
+            ("collection changed", Box::new(move |db| db.update_collection(collection, "Summer", "", 1).unwrap())),
+            ("collection gone", Box::new(move |db| db.trash_collection(collection).unwrap())),
             (
                 "new folder",
                 Box::new(move |db| {

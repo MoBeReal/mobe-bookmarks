@@ -1,7 +1,7 @@
 # MoBe Bookmarks
 
 A bookmark manager for Windows, written in Rust with [egui](https://www.egui.rs/): folders, tags,
-a reading list, dead-link checking, import from your browsers (including Opera's open tabs and
+collections, notes, a reading list, dead-link checking, import from your browsers (including Opera's open tabs and
 workspaces), and an extension to save pages from Opera, Chrome or Edge.
 
 ## Download
@@ -13,6 +13,26 @@ browser extension uses. Windows may warn that the app is from an unknown publish
 signed); choose **More info → Run anyway**.
 
 To build it yourself instead, see [Build and run](#build-and-run).
+
+## Version 0.14: collections and notes
+
+- **Collections.** A folder says where a bookmark is kept; a collection is a page you put together about
+  something: a project, a trip, a topic. Make one with the **+** next to *Collections* in the sidebar,
+  then drag bookmarks onto it, or right-click them and choose *Collections*. A bookmark can be in as many
+  as you like, and stays in its folder.
+- **Arrange it your way.** Drag bookmarks, notes and headings up and down. **+ Heading** splits the page
+  into parts, and right-click → *Add a comment…* says why a bookmark is there (shown only in that
+  collection). The **×** on a row, or the **Delete** key, takes something out of the collection without
+  deleting it. Notes also have a bin, which moves the note itself to the Trash.
+- **Notes that don't need a web address.** **Ctrl+Shift+N** opens an empty note from anywhere in the app:
+  type, press Ctrl+Enter, done. It goes into the folder, tag or collection you're looking at. All of them
+  are under **Notes** in the sidebar, and they can have a title, a folder and tags.
+- **Search** finds notes too, and the comments in collections. `is:note` lists only notes,
+  `collection:trip` what is in a collection.
+- Undo, the Trash and backups cover all of this, and so do JSON exports and imports. HTML files don't:
+  browsers have nothing like it.
+- Older versions of the app can open the same data, but show notes as bookmarks without an address, and
+  no collections.
 
 ## Version 0.13: updates by itself, finds more, tidier tags
 
@@ -319,8 +339,8 @@ can be downloaded from the run's page for 30 days. To publish a release:
 3. Tag the version and push the tag:
 
    ```
-   git tag v0.13.0
-   git push origin v0.13.0
+   git tag v0.14.0
+   git push origin v0.14.0
    ```
 
 GitHub then builds both programs and publishes a release named after the tag, with the zip
@@ -344,17 +364,18 @@ while the app is closed. To use a different file, set the `MOBE_BOOKMARKS_DB` en
 | Keys | Action |
 |---|---|
 | Ctrl+N | Add bookmark |
+| Ctrl+Shift+N | Write a note |
 | Ctrl+F | Search |
 | Esc | Clear search, close dialog, cancel a drag, or clear the selection |
 | Enter | Open selected bookmarks |
 | F2 | Edit selected bookmark |
-| Delete | Move selected bookmarks to the Trash |
+| Delete | Move selected bookmarks to the Trash (in a collection: take them out of it) |
 | Up, Down, Page Up, Page Down, Home, End | Move in the list (with Shift: select on the way) |
 | Down, in the search box | Go to the results |
 | Ctrl+A | Select all bookmarks in the list |
 | Ctrl+Z | Undo the last change |
 | Ctrl+Y, Ctrl+Shift+Z | Do an undone change again |
-| Ctrl+Enter | Save in the bookmark dialog |
+| Ctrl+Enter | Save in the bookmark and note dialogs |
 
 Double-click a bookmark to open it. Right-click bookmarks, folders and tags for more options.
 
@@ -368,6 +389,7 @@ Double-click a bookmark to open it. Right-click bookmarks, folders and tags for 
 - `src/pagetext.rs`: the text of the offline copies, for searching
 - `src/app/searches_ui.rs`, `src/app/tags_ui.rs`: saved searches; merging and removing tags
 - `src/undo.rs`: undo and redo
+- `src/app/collections_ui.rs`, `src/app/notes_ui.rs`: collections; writing notes
 - `src/wayback.rs`, `src/app/rescue_ui.rs`: finding copies of dead pages in the Wayback Machine
 - `src/offline.rs`, `src/app/offline_ui.rs`: offline copies of pages
 - `src/glass.rs`, `src/app/settings_ui.rs`: glass effects, and the Settings dialog

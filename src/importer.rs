@@ -33,6 +33,22 @@ pub struct Link {
     pub read_state: crate::db::ReadState,
     /// For an archived copy (our own JSON files only): the page's address before.
     pub original_url: Option<String>,
+    /// A note without an address (our own JSON files only). Its text is in `notes`.
+    pub is_note: bool,
+}
+
+/// A collection in one of our own JSON files.
+pub struct ImportedCollection {
+    pub name: String,
+    pub about: String,
+    pub color: usize,
+    pub items: Vec<ImportedItem>,
+}
+
+pub enum ImportedItem {
+    Heading(String),
+    Link { url: String, comment: String },
+    Note { title: String, text: String, comment: String },
 }
 
 /// A top-level group in a browser, such as "Bookmarks bar" or "Speed Dial".
@@ -48,12 +64,12 @@ impl Root {
     }
 }
 
-/// Counts the links that can be imported (web and file links).
+/// Counts what can be imported (web and file links, and notes).
 pub fn count_links(nodes: &[Node]) -> usize {
     nodes
         .iter()
         .map(|n| match n {
-            Node::Link(l) => usize::from(crate::db::is_supported_url(&l.url)),
+            Node::Link(l) => usize::from(l.is_note || crate::db::is_supported_url(&l.url)),
             Node::Folder { children, .. } => count_links(children),
         })
         .sum()
@@ -646,11 +662,9 @@ fn load_json(path: &Path) -> Result<Vec<Root>, String> {
                 .collect()
         })
         .unwrap_or_default();
-    let unsorted: Vec<Node> = v
-        .get("unsorted")
-        .and_then(|u| u.as_array())
-        .map(|a| a.iter().filter_map(json_link).collect())
-        .unwrap_or_default();
+    let list = |key: &str| v.get(key).and_then(Value::as_array).into_iter().flatten();
+    let unsorted: Vec<Node> =
+        list("unsorted").filter_map(json_link).chain(list("notes").filter_map(json_note)).collect();
     if !unsorted.is_empty() {
         // No name: goes into the import folder, or Unsorted without one.
         roots.push(Root { name: String::new(), children: unsorted });
@@ -671,8 +685,21 @@ fn json_children(folder: &Value) -> Vec<Node> {
                 .collect()
         })
         .unwrap_or_default();
-    out.extend(folder.get("bookmarks").and_then(|b| b.as_array()).into_iter().flatten().filter_map(json_link));
+    let list = |key: &str| folder.get(key).and_then(Value::as_array).into_iter().flatten();
+    out.extend(list("bookmarks").filter_map(json_link));
+    out.extend(list("notes").filter_map(json_note));
     out
+}
+
+/// A note: like a bookmark, with "text" and no address.
+fn json_note(v: &Value) -> Option<Node> {
+    let mut b = v.clone();
+    let text = v.get("text")?.as_str()?;
+    let fields = b.as_object_mut()?;
+    fields.insert("url".into(), "".into());
+    fields.insert("notes".into(), text.into());
+    let Some(Node::Link(link)) = json_link(&b) else { return None };
+    Some(Node::Link(Link { is_note: true, ..link }))
 }
 
 fn json_link(b: &Value) -> Option<Node> {
@@ -693,6 +720,7 @@ fn json_link(b: &Value) -> Option<Node> {
             _ => crate::db::ReadState::None,
         },
         original_url: Some(s("original_url")).filter(|u| crate::db::is_supported_url(u)),
+        is_note: false,
     }))
 }
 
@@ -720,6 +748,33 @@ pub fn json_searches(path: &Path) -> Vec<(String, String)> {
     list.iter()
         .filter_map(|s| Some((s.get("name")?.as_str()?.to_string(), s.get("search")?.as_str()?.to_string())))
         .filter(|(name, search)| !name.trim().is_empty() && !search.trim().is_empty())
+        .collect()
+}
+
+/// Collections stored in a JSON export.
+pub fn json_collections(path: &Path) -> Vec<ImportedCollection> {
+    let Some(v) = fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return Vec::new() };
+    let s = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+    let list = |v: &Value, key: &str| v.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+    let item = |i: &Value| {
+        let comment = s(i, "comment");
+        if i.get("heading").is_some() {
+            Some(ImportedItem::Heading(s(i, "heading")))
+        } else if i.get("url").is_some() {
+            Some(ImportedItem::Link { url: s(i, "url"), comment })
+        } else {
+            i.get("note").map(|_| ImportedItem::Note { title: s(i, "title"), text: s(i, "note"), comment })
+        }
+    };
+    list(&v, "collections")
+        .iter()
+        .map(|c| ImportedCollection {
+            name: s(c, "name").trim().to_string(),
+            about: s(c, "about"),
+            color: crate::theme::TAG_NAMES.iter().position(|n| *n == s(c, "color")).unwrap_or(0),
+            items: list(c, "items").iter().filter_map(item).collect(),
+        })
+        .filter(|c| !c.name.is_empty())
         .collect()
 }
 

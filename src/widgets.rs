@@ -57,6 +57,12 @@ pub fn paint_letter_tile(ui: &Ui, rect: Rect, letter: char, bg: Color32, fg: Col
     p.text(rect.center(), Align2::CENTER_CENTER, letter.to_uppercase().to_string(), theme::semibold(15.0), fg);
 }
 
+/// The tile of a note.
+pub fn paint_note_tile(ui: &Ui, rect: Rect) {
+    ui.painter().rect_filled(rect, CornerRadius::same(8), theme::p().warning_bg);
+    paint_icon(ui.painter(), rect.center(), Icon::Note, theme::p().warning);
+}
+
 /// Filled accent button for the main action of a view.
 pub fn primary_button(ui: &mut Ui, text: &str) -> Response {
     filled_button(ui, text, theme::p().accent, theme::p().accent_hover)
@@ -151,6 +157,29 @@ pub enum Icon {
     Calendar,
     Settings,
     Search,
+    Note,
+    /// Takes something away without deleting it.
+    Cross,
+    /// A square of this colour, for collections.
+    Swatch(Color32),
+}
+
+/// A small button at the right of a row. `quiet` ones are always there, so they are drawn lighter.
+pub fn row_button(ui: &Ui, center: Pos2, id: egui::Id, icon: Icon, tip: &str, quiet: bool) -> bool {
+    let r = Rect::from_center_size(center, Vec2::splat(28.0));
+    let resp = ui.interact(r, id, Sense::click()).on_hover_text(tip);
+    let p = theme::p();
+    let color = match (resp.hovered(), icon) {
+        (true, Icon::Trash) => p.danger,
+        (true, _) => p.text,
+        (false, _) if quiet => p.text_3,
+        (false, _) => p.text_2,
+    };
+    if resp.hovered() {
+        ui.painter().rect_filled(r, CornerRadius::same(6), p.border);
+    }
+    paint_icon(ui.painter(), center, icon, color);
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
 pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
@@ -216,6 +245,10 @@ pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
             p.add(egui::Shape::line(vec![pt(-3.5, -1.0), pt(0.0, 2.5), pt(3.5, -1.0)], st));
             p.add(egui::Shape::line(vec![pt(-6.5, 1.5), pt(-6.5, 6.5), pt(6.5, 6.5), pt(6.5, 1.5)], st));
         }
+        Icon::Cross => {
+            p.line_segment([pt(-4.5, -4.5), pt(4.5, 4.5)], st);
+            p.line_segment([pt(-4.5, 4.5), pt(4.5, -4.5)], st);
+        }
         Icon::Trash => {
             p.line_segment([pt(-6.5, -4.5), pt(6.5, -4.5)], st);
             p.add(egui::Shape::line(vec![pt(-2.5, -4.5), pt(-2.0, -6.5), pt(2.0, -6.5), pt(2.5, -4.5)], st));
@@ -240,6 +273,18 @@ pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
                 p.line_segment([pt(-7.0, y), pt(7.0, y)], st);
                 p.circle_filled(pt(x, y), 2.3, color);
             }
+        }
+        Icon::Note => {
+            // A sheet with a folded corner.
+            p.add(egui::Shape::closed_line(
+                vec![pt(-5.5, -6.5), pt(2.0, -6.5), pt(5.5, -3.0), pt(5.5, 6.5), pt(-5.5, 6.5)],
+                st,
+            ));
+            p.line_segment([pt(-2.5, -1.0), pt(2.5, -1.0)], st);
+            p.line_segment([pt(-2.5, 2.5), pt(2.5, 2.5)], st);
+        }
+        Icon::Swatch(c) => {
+            p.rect_filled(Rect::from_center_size(pt(0.0, 0.0), Vec2::splat(12.0)), CornerRadius::same(4), c);
         }
         Icon::Search => {
             p.circle_stroke(pt(-1.5, -1.5), 4.8, st);

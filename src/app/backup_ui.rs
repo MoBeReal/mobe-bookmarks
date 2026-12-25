@@ -2,7 +2,7 @@
 
 use eframe::egui::{self, Align, CursorIcon, Layout, RichText, ScrollArea, Ui};
 
-use super::{BookmarkApp, View, count_label};
+use super::{BookmarkApp, View, count_items};
 use crate::backups::{self, Backup, Reason};
 use crate::db::Id;
 use crate::export::{self, Scope};
@@ -82,24 +82,36 @@ impl BookmarkApp {
         ui.label(RichText::new("Export").font(theme::semibold(14.0)).color(c.text));
         ui.add_space(2.0);
         ui.radio_value(&mut st.html, true, "Bookmarks HTML file: can be imported into any browser");
-        ui.radio_value(&mut st.html, false, "JSON file: everything, including notes, tags and reading list");
+        ui.radio_value(&mut st.html, false, "JSON file: everything, including notes, collections and tags");
+        if st.html && !(self.lib.notes.is_empty() && self.lib.collections.is_empty()) {
+            ui.label(
+                RichText::new("Browsers don\u{2019}t know notes and collections, so those are only in the JSON file.")
+                    .size(12.5)
+                    .color(c.text_3),
+            );
+        }
         let scope = match (st.folder, st.only_folder) {
             (Some(id), true) => Scope::Folder(id),
             _ => Scope::All,
         };
+        // What the file will hold.
+        let label = |scope| {
+            let (bookmarks, notes) = export::count(&self.lib, scope);
+            count_items(bookmarks, if st.html { 0 } else { notes })
+        };
         if let Some(id) = st.folder.filter(|id| self.lib.folder(*id).is_some()) {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.radio_value(&mut st.only_folder, false, format!("All bookmarks ({})", self.lib.bookmarks.len()));
+                ui.radio_value(&mut st.only_folder, false, format!("Everything ({})", label(Scope::All)));
                 ui.add_space(10.0);
                 let name = self.lib.folder(id).map(|f| f.name.clone()).unwrap_or_default();
-                let n = export::count(&self.lib, Scope::Folder(id));
+                let n = label(Scope::Folder(id));
                 ui.radio_value(&mut st.only_folder, true, format!("Only \u{201C}{name}\u{201D} ({n})"));
             });
         }
         ui.add_space(8.0);
-        let n = export::count(&self.lib, scope);
-        if widgets::primary_button(ui, &format!("Export {}…", count_label(n))).clicked() {
+        let n = label(scope);
+        if widgets::primary_button(ui, &format!("Export {n}…")).clicked() {
             let (ext, filter) = if st.html { ("html", "Bookmarks HTML") } else { ("json", "JSON") };
             let date = chrono::Local::now().format("%Y-%m-%d");
             let suggested = match scope {
@@ -121,7 +133,7 @@ impl BookmarkApp {
             {
                 let text = if st.html { export::to_html(&self.lib, scope) } else { export::to_json(&self.lib, scope) };
                 st.message = Some(match std::fs::write(&path, text) {
-                    Ok(()) => (format!("Exported {} to {}", count_label(n), path.display()), false),
+                    Ok(()) => (format!("Exported {n} to {}", path.display()), false),
                     Err(e) => (format!("Could not write the file: {e}"), true),
                 });
             }
@@ -308,7 +320,7 @@ impl BookmarkApp {
                     self.notify(format!(
                         "Backup from {} restored  ·  {}",
                         backup.created.format("%b %-d, %H:%M"),
-                        count_label(self.lib.bookmarks.len())
+                        count_items(self.lib.bookmarks.len(), self.lib.notes.len())
                     ));
                     return true;
                 }
