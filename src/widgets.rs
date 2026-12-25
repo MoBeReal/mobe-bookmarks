@@ -57,6 +57,12 @@ pub fn paint_letter_tile(ui: &Ui, rect: Rect, letter: char, bg: Color32, fg: Col
     p.text(rect.center(), Align2::CENTER_CENTER, letter.to_uppercase().to_string(), theme::semibold(15.0), fg);
 }
 
+/// The tile of a note.
+pub fn paint_note_tile(ui: &Ui, rect: Rect) {
+    ui.painter().rect_filled(rect, CornerRadius::same(8), theme::p().warning_bg);
+    paint_icon(ui.painter(), rect.center(), Icon::Note, theme::p().warning);
+}
+
 /// Filled accent button for the main action of a view.
 pub fn primary_button(ui: &mut Ui, text: &str) -> Response {
     filled_button(ui, text, theme::p().accent, theme::p().accent_hover)
@@ -151,6 +157,9 @@ pub enum Icon {
     Calendar,
     Settings,
     Search,
+    Note,
+    /// A square of this colour, for collections.
+    Swatch(Color32),
 }
 
 pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
@@ -240,6 +249,18 @@ pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
                 p.line_segment([pt(-7.0, y), pt(7.0, y)], st);
                 p.circle_filled(pt(x, y), 2.3, color);
             }
+        }
+        Icon::Note => {
+            // A sheet with a folded corner.
+            p.add(egui::Shape::closed_line(
+                vec![pt(-5.5, -6.5), pt(2.0, -6.5), pt(5.5, -3.0), pt(5.5, 6.5), pt(-5.5, 6.5)],
+                st,
+            ));
+            p.line_segment([pt(-2.5, -1.0), pt(2.5, -1.0)], st);
+            p.line_segment([pt(-2.5, 2.5), pt(2.5, 2.5)], st);
+        }
+        Icon::Swatch(c) => {
+            p.rect_filled(Rect::from_center_size(pt(0.0, 0.0), Vec2::splat(12.0)), CornerRadius::same(4), c);
         }
         Icon::Search => {
             p.circle_stroke(pt(-1.5, -1.5), 4.8, st);

@@ -187,10 +187,11 @@ impl BookmarkApp {
                                     .color(c.text),
                             );
                             ui.add_space(4.0);
-                            if ui.button("Read later").clicked() {
+                            if !self.links_in(&ids).is_empty() && ui.button("Read later").clicked() {
                                 actions.push(Action::SetReadState(ids.clone(), crate::db::ReadState::Unread));
                             }
                             ui.menu_button("Move to", |ui| self.move_to_menu(ui, &ids, None, actions));
+                            ui.menu_button("Collections", |ui| self.collections_menu(ui, &ids, actions));
                             if !self.lib.tags.is_empty() {
                                 ui.menu_button("Tag", |ui| {
                                     for t in &self.lib.tags {
@@ -202,6 +203,12 @@ impl BookmarkApp {
                             }
                             if !self.tags_on(&ids).is_empty() {
                                 ui.menu_button("Remove tag", |ui| self.untag_menu(ui, &ids, actions));
+                            }
+                            if let Some(c) = self.shown_collection()
+                                && ui.button("Take out").on_hover_text("Remove from this collection (Delete)").clicked()
+                            {
+                                let remove = super::CollectionAction::Remove(c, ids.clone());
+                                actions.push(Action::Collection(remove));
                             }
                             if ui.button(RichText::new("Trash").color(c.danger)).clicked() {
                                 actions.push(Action::TrashMany(ids.clone()));

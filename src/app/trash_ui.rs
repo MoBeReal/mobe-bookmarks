@@ -5,7 +5,8 @@ use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, RichText, ScrollArea, Sense, Ui, Vec2,
 };
 
-use super::{Action, BookmarkApp, DeleteTarget, ROW_GAP, ROW_HEIGHT, count_label};
+use super::collections_ui::CollectionAction;
+use super::{Action, BookmarkApp, DeleteTarget, ROW_GAP, ROW_HEIGHT, count_items, label_of};
 use crate::db;
 use crate::theme;
 use crate::widgets::{self, Icon};
@@ -20,21 +21,32 @@ fn when(ms: Option<i64>) -> String {
 enum Item {
     Folder(db::Id),
     Bookmark(db::Id),
+    Collection(db::Id),
 }
 
 impl BookmarkApp {
-    pub(super) fn trash_summary(&self) -> String {
-        let n = self.lib.trash_bookmarks.len();
-        let f = self.lib.trash_top_folders().len();
-        if n == 0 && f == 0 {
-            return "Empty".into();
-        }
+    /// "3 bookmarks and 1 note", "2 folders", "1 collection": what there is of each.
+    pub(super) fn trash_contents(&self) -> Vec<String> {
         let mut parts = Vec::new();
-        if n > 0 {
-            parts.push(count_label(n));
+        if !self.lib.trash_bookmarks.is_empty() {
+            parts.push(label_of(self.lib.trash_bookmarks.iter()));
         }
-        if f > 0 {
-            parts.push(if f == 1 { "1 folder".into() } else { format!("{f} folders") });
+        for (n, one) in
+            [(self.lib.trash_top_folders().len(), "folder"), (self.lib.trash_collections.len(), "collection")]
+        {
+            match n {
+                0 => {}
+                1 => parts.push(format!("1 {one}")),
+                n => parts.push(format!("{n} {one}s")),
+            }
+        }
+        parts
+    }
+
+    pub(super) fn trash_summary(&self) -> String {
+        let parts = self.trash_contents();
+        if parts.is_empty() {
+            return "Empty".into();
         }
         format!("{}  ·  Deleted items stay here until you empty the Trash.", parts.join(", "))
     }
@@ -42,15 +54,18 @@ impl BookmarkApp {
     pub(super) fn trash_list(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let folders = self.lib.trash_top_folders();
         let bookmarks = self.lib.trash_loose_bookmarks();
-        if folders.is_empty() && bookmarks.is_empty() {
+        let collections = &self.lib.trash_collections;
+        if folders.is_empty() && bookmarks.is_empty() && collections.is_empty() {
             ui.add_space(60.0);
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("The Trash is empty").font(theme::semibold(16.0)).color(theme::p().text));
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("Deleted bookmarks and folders appear here, so you can bring them back.")
-                        .size(13.0)
-                        .color(theme::p().text_2),
+                    RichText::new(
+                        "Deleted bookmarks, notes, folders and collections appear here, so you can bring them back.",
+                    )
+                    .size(13.0)
+                    .color(theme::p().text_2),
                 );
             });
             return;
@@ -58,7 +73,7 @@ impl BookmarkApp {
         // Only the rows in view are drawn, however full the Trash is.
         ScrollArea::vertical().id_salt("trash").auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
             let step = ROW_HEIGHT + ROW_GAP;
-            let total = folders.len() + bookmarks.len();
+            let total = folders.len() + collections.len() + bookmarks.len();
             ui.set_height(total as f32 * step + 16.0);
             let origin = ui.max_rect().min;
             let width = ui.available_width();
@@ -67,45 +82,62 @@ impl BookmarkApp {
             for i in first..last {
                 let rect = Rect::from_min_size(origin + Vec2::new(0.0, i as f32 * step), Vec2::new(width, ROW_HEIGHT));
                 if let Some(f) = folders.get(i) {
-                    let n = self.lib.trash_folder_count(f.id);
-                    let mut detail =
-                        if n == 0 { "Folder".to_string() } else { format!("Folder  ·  {}", count_label(n)) };
+                    let inside = self.lib.trash_folder_items(f.id);
+                    let mut detail = "Folder".to_string();
+                    if !inside.is_empty() {
+                        detail += &format!("  ·  {}", label_of(inside.into_iter()));
+                    }
                     if let Some(parent) = f.parent_id.filter(|p| self.lib.folder_any(*p).is_some()) {
                         detail += &format!("  ·  was in {}", self.lib.folder_path(parent));
                     }
                     detail += &format!("  ·  deleted {}", when(f.deleted_at));
-                    trash_row(ui, rect, Item::Folder(f.id), &f.name, &detail, None, actions);
+                    trash_row(ui, rect, Item::Folder(f.id), &f.name, &detail, Err(Icon::Folder), actions);
                     continue;
                 }
-                let b = bookmarks[i - folders.len()];
+                let i = i - folders.len();
+                if let Some(c) = collections.get(i) {
+                    let notes = self.lib.in_collection(c).filter(|b| b.is_note()).count();
+                    let detail = format!(
+                        "Collection  ·  {}  ·  deleted {}",
+                        count_items(self.lib.in_collection(c).count() - notes, notes),
+                        when(c.deleted_at)
+                    );
+                    let icon = Icon::Swatch(theme::tag_colors(c.color).1.gamma_multiply(0.6));
+                    trash_row(ui, rect, Item::Collection(c.id), &c.name, &detail, Err(icon), actions);
+                    continue;
+                }
+                let b = bookmarks[i - collections.len()];
                 let domain = b.domain();
-                let mut detail = domain.clone();
+                let mut detail = if b.is_note() { "Note".to_string() } else { domain.clone() };
                 if let Some(folder) = b.folder_id.filter(|f| self.lib.folder_any(*f).is_some()) {
                     detail += &format!("  ·  was in {}", self.lib.folder_path(folder));
                 }
                 detail += &format!("  ·  deleted {}", when(b.deleted_at));
                 let tile = theme::domain_colors(&domain);
                 let letter = domain.chars().next().unwrap_or('?');
-                trash_row(ui, rect, Item::Bookmark(b.id), &b.title, &detail, Some((letter, tile)), actions)
-                    .on_hover_text_at_pointer(&b.url);
+                let tile = if b.is_note() { Err(Icon::Note) } else { Ok((letter, tile)) };
+                let tip = if b.is_note() { super::collections_ui::beginning(&b.notes, 700) } else { b.url.clone() };
+                trash_row(ui, rect, Item::Bookmark(b.id), b.name(), &detail, tile, actions)
+                    .on_hover_text_at_pointer(tip);
             }
         });
     }
 }
 
-/// One row in the Trash. `tile` is (letter, colours) for bookmarks; folders get a folder icon.
+/// One row in the Trash. `tile` is (letter, colours) for bookmarks, and an icon for the rest.
 fn trash_row(
     ui: &mut Ui,
     rect: Rect,
     item: Item,
     title: &str,
     detail: &str,
-    tile: Option<(char, (Color32, Color32))>,
+    tile: Result<(char, (Color32, Color32)), Icon>,
     actions: &mut Vec<Action>,
 ) -> egui::Response {
     let id = match item {
         Item::Folder(id) => egui::Id::unique(("trash_folder", id)),
         Item::Bookmark(id) => egui::Id::unique(("trash_bookmark", id)),
+        Item::Collection(id) => egui::Id::unique(("trash_collection", id)),
     };
     let resp = ui.interact(rect, id, Sense::click());
     // contains_pointer, not hovered: the row stops counting as "hovered" while a button
@@ -118,12 +150,12 @@ fn trash_row(
     // Faded tile, to show the item is deleted.
     let tile_rect = Rect::from_min_size(Pos2::new(rect.left() + 12.0, rect.center().y - 17.0), Vec2::splat(34.0));
     match tile {
-        Some((letter, (bg, fg))) => {
+        Ok((letter, (bg, fg))) => {
             widgets::paint_letter_tile(ui, tile_rect, letter, bg.gamma_multiply(0.55), fg.gamma_multiply(0.6))
         }
-        None => {
+        Err(icon) => {
             ui.painter().rect_filled(tile_rect, CornerRadius::same(8), theme::p().field_bg);
-            widgets::paint_icon(ui.painter(), tile_rect.center(), Icon::Folder, theme::p().text_2);
+            widgets::paint_icon(ui.painter(), tile_rect.center(), icon, theme::p().text_2);
         }
     }
 
@@ -180,6 +212,9 @@ fn trash_row(
     let (restore_action, forever_target) = match item {
         Item::Folder(id) => (Action::RestoreFolder(id), DeleteTarget::FolderForever(id)),
         Item::Bookmark(id) => (Action::RestoreBookmark(id), DeleteTarget::BookmarkForever(id)),
+        Item::Collection(id) => {
+            (Action::Collection(CollectionAction::Restore(id)), DeleteTarget::CollectionForever(id))
+        }
     };
     let mut menu_restore = false;
     let mut menu_forever = false;

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use eframe::egui::{self, RichText, ScrollArea, Ui, Vec2};
 
-use super::{Action, BookmarkApp, count_label, short};
+use super::{Action, BookmarkApp, label_of, short};
 use crate::db::{Id, Tag};
 use crate::{theme, widgets};
 
@@ -28,12 +28,14 @@ impl BookmarkApp {
 
     pub(super) fn untag(&mut self, ids: &[Id], tag: Id) {
         let name = self.lib.tag(tag).map(|t| t.name.clone()).unwrap_or_default();
-        if let Some(n) = self.change(|db| db.remove_tag_from(ids, tag)) {
+        let had = ids.iter().filter_map(|id| self.lib.bookmark(*id)).filter(|b| b.tag_ids.contains(&tag));
+        let what = label_of(had);
+        if self.change(|db| db.remove_tag_from(ids, tag)).is_some() {
             // They have left the list, so they shouldn't stay selected out of sight.
             if self.view == super::View::Tag(tag) && self.search.trim().is_empty() {
                 self.selected.clear();
             }
-            self.notify_done(format!("Tag \u{201C}{}\u{201D} removed  ·  {}", short(&name), count_label(n)));
+            self.notify_done(format!("Tag \u{201C}{}\u{201D} removed  ·  {}", short(&name), what));
         }
     }
 
@@ -81,12 +83,12 @@ impl BookmarkApp {
         });
         ui.add_space(10.0);
         let picked: HashSet<Id> = from.iter().copied().collect();
-        let n = self.lib.bookmarks.iter().filter(|b| b.tag_ids.iter().any(|t| picked.contains(t))).count();
+        let tagged = label_of(self.lib.items().filter(|b| b.tag_ids.iter().any(|t| picked.contains(t))));
         let what = match from.len() {
             0 => "Pick the tags that mean the same thing.".to_string(),
             k => format!(
                 "{} will get the tag \u{201C}{kept}\u{201D} instead, and {} will be gone.",
-                count_label(n),
+                tagged,
                 if k == 1 { "the picked tag".to_string() } else { format!("the {k} picked tags") }
             ),
         };

@@ -30,6 +30,8 @@ pub(super) struct ImportState {
     error: Option<String>,
     /// Scroll the list to the selected row (the list gets shorter once something is selected).
     scroll_to_selected: bool,
+    /// Collections and saved searches in a JSON export that aren't here yet.
+    extras: usize,
     /// Tag colours from a JSON export.
     tag_colors: std::collections::HashMap<String, usize>,
 }
@@ -54,6 +56,7 @@ impl ImportState {
             skip_duplicates: true,
             error: None,
             scroll_to_selected: false,
+            extras: 0,
             tag_colors: Default::default(),
         }
     }
@@ -69,17 +72,33 @@ impl ImportState {
         } else {
             Default::default()
         };
+        self.extras = if entry.source.kind == SourceKind::Json {
+            let path = &entry.source.path;
+            let has = |name: &str| app.lib.collections.iter().any(|c| c.name.to_lowercase() == name.to_lowercase());
+            importer::json_collections(path).iter().filter(|c| !has(&c.name)).count()
+                + importer::json_searches(path)
+                    .iter()
+                    .filter(|(_, q)| !app.lib.searches.iter().any(|s| s.query == *q))
+                    .count()
+        } else {
+            0
+        };
         let roots = entry.roots.as_deref().unwrap_or(&[]);
         self.root_enabled = vec![true; roots.len()];
-        let existing: HashSet<String> = app.lib.bookmarks.iter().map(|b| db::url_key(&b.url)).collect();
+        let existing: HashSet<String> = app.lib.items().map(key_of).collect();
         self.root_duplicates = roots.iter().map(|r| count_existing(&r.children, &existing)).collect();
     }
+}
+
+fn key_of(b: &db::Bookmark) -> String {
+    if b.is_note() { db::note_key(&b.title, &b.notes) } else { db::url_key(&b.url) }
 }
 
 fn count_existing(nodes: &[Node], existing: &HashSet<String>) -> usize {
     nodes
         .iter()
         .map(|n| match n {
+            Node::Link(l) if l.is_note => usize::from(existing.contains(&db::note_key(&l.title, &l.notes))),
             Node::Link(l) => usize::from(existing.contains(&db::url_key(&l.url))),
             Node::Folder { children, .. } => count_existing(children, existing),
         })
@@ -120,9 +139,14 @@ fn thousands(n: usize) -> String {
     out
 }
 
-/// "bookmark(s)" or "tab(s)" depending on the source.
+/// "bookmark(s)", "tab(s)" or "item(s)" depending on the source.
 fn items(source: &Source, n: usize) -> String {
-    if source.is_tabs() { plural(n, "tab", "tabs") } else { plural(n, "bookmark", "bookmarks") }
+    match source.kind {
+        // They can hold notes too.
+        SourceKind::Json => plural(n, "item", "items"),
+        _ if source.is_tabs() => plural(n, "tab", "tabs"),
+        _ => plural(n, "bookmark", "bookmarks"),
+    }
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -282,7 +306,7 @@ impl BookmarkApp {
             return true;
         }
         if import {
-            if count == 0 {
+            if count == 0 && st.extras == 0 {
                 st.error = Some(if total == 0 {
                     "Select at least one group to import.".into()
                 } else {
@@ -300,13 +324,20 @@ impl BookmarkApp {
             self.backup_before(crate::backups::Reason::BeforeImport);
             let searches =
                 if source.kind == SourceKind::Json { importer::json_searches(&source.path) } else { Vec::new() };
+            let collections =
+                if source.kind == SourceKind::Json { importer::json_collections(&source.path) } else { Vec::new() };
             let imported = self.change(|db| {
                 let report = db.import(&selected, &opts)?;
                 db.import_searches(&searches)?;
+                db.import_collections(&collections)?;
                 Ok(report)
             });
             if let Some(report) = imported {
-                let mut msg = format!("Imported {}", items(&source, report.added));
+                let mut msg = match report.notes {
+                    0 if source.kind == SourceKind::Json => format!("Imported {}", super::count_label(report.added)),
+                    0 => format!("Imported {}", items(&source, report.added)),
+                    n => format!("Imported {}", super::count_items(report.added - n, n)),
+                };
                 if report.duplicates > 0 {
                     msg += &format!("  ·  {} already saved", thousands(report.duplicates));
                 }

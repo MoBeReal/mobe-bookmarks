@@ -168,7 +168,16 @@ fn from_the_search_box_to_the_results() {
 #[test]
 fn shortcuts_never_hang() {
     let mut b = Bench::new("shortcuts", 60);
-    let views = [View::All, View::Recent, View::Folder(1), View::ReadLater, View::Duplicates, View::Links, View::Trash];
+    let views = [
+        View::All,
+        View::Notes,
+        View::Recent,
+        View::Folder(1),
+        View::ReadLater,
+        View::Duplicates,
+        View::Links,
+        View::Trash,
+    ];
     for view in views {
         b.app.view = view;
         for key in [Key::ArrowDown, Key::End, Key::F2, Key::Escape, Key::Delete, Key::PageUp, Key::Escape] {
@@ -374,6 +383,8 @@ fn draws_everything() {
             Action::AskMergeTags(tag),
             Action::SaveSearch,
             Action::EditSearch(1),
+            Action::AddNote(None),
+            Action::Collection(CollectionAction::New(vec![1])),
         ];
         for action in actions {
             b.app.apply(&ctx, action);
@@ -693,4 +704,166 @@ fn installing_an_update() {
     assert!(b.app.toast.take().unwrap().message.contains(crate::updates::CURRENT));
     b.app.note_version();
     assert!(b.app.toast.is_none());
+}
+
+#[test]
+fn writing_notes() {
+    let mut b = Bench::new("notes", 40);
+    let ctx = b.ctx.clone();
+    // Anywhere, with the keyboard only.
+    b.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+    b.frame(vec![]);
+    b.frame(vec![Event::Text("Buy a lighthouse".into())]);
+    b.press(Key::Escape);
+    b.press(Key::Escape);
+    assert!(b.app.dialog.is_some(), "Esc doesn't throw away what was written");
+    b.key(Key::Enter, Modifiers::COMMAND);
+    assert!(b.app.dialog.is_none());
+    assert_eq!(b.app.lib.notes.len(), 1);
+    let note = b.app.lib.notes[0].clone();
+    assert_eq!((note.name(), note.title.as_str(), note.folder_id), ("Buy a lighthouse", "", None));
+    assert_eq!(b.app.lib.bookmarks.len(), 40, "not among the bookmarks");
+    b.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+    b.press(Key::Escape);
+    assert!(b.app.dialog.is_none(), "nothing was written: Esc closes it");
+
+    // It is in its own list, in searches, and in the folder and tag it is given.
+    b.app.apply(&ctx, Action::Show(View::Notes));
+    b.frame(vec![]);
+    assert_eq!(b.app.visible_ids(), [note.id]);
+    b.app.apply(&ctx, Action::Show(View::All));
+    assert!(!b.app.visible_ids().contains(&note.id));
+    for (query, n) in [("lighthouse", 1), ("is:note", 1), ("is:unsorted", 0), ("-is:note", 40)] {
+        b.app.search = query.into();
+        b.frame(vec![]);
+        assert_eq!(b.app.visible_ids().len(), n, "{query}");
+    }
+    let tag = b.app.db.add_tag("ideas", 0).unwrap();
+    b.app.reload();
+    b.app.apply(&ctx, Action::Move(vec![note.id, 1], Some(5)));
+    assert_eq!(b.app.toast.as_ref().unwrap().message, "1 bookmark and 1 note moved to Folder 04");
+    b.app.apply(&ctx, Action::TagMany(vec![note.id], tag));
+    for view in [View::Folder(5), View::Tag(tag)] {
+        b.app.apply(&ctx, Action::Show(view));
+        b.frame(vec![]);
+        assert!(b.app.visible_ids().contains(&note.id));
+    }
+
+    // What is about links leaves notes alone.
+    let all = vec![1, note.id];
+    b.app.apply(&ctx, Action::SetReadState(all.clone(), ReadState::Unread));
+    assert_eq!(b.app.lib.bookmark(note.id).unwrap().read_state, ReadState::None);
+    assert_eq!(b.app.links_in(&all), [1]);
+    b.app.apply(&ctx, Action::Open(note.id));
+    assert!(matches!(&b.app.dialog, Some(Dialog::Bookmark(f)) if f.note && f.id == Some(note.id)));
+    b.app.dialog = None;
+    b.app.apply(&ctx, Action::Move(vec![note.id], None));
+    b.app.db.trash_unsorted().unwrap();
+    b.app.reload();
+    assert_eq!(b.app.lib.notes.len(), 1, "clearing out Unsorted keeps it");
+
+    // Trash and back.
+    b.app.apply(&ctx, Action::TrashMany(vec![note.id]));
+    b.app.apply(&ctx, Action::Show(View::Trash));
+    b.frame(vec![]);
+    assert!(b.app.lib.notes.is_empty());
+    assert_eq!(b.app.trash_contents(), ["1 note"]);
+    b.app.apply(&ctx, Action::RestoreBookmark(note.id));
+    assert_eq!(b.app.lib.notes.len(), 1);
+}
+
+#[test]
+fn putting_a_collection_together() {
+    let mut b = Bench::new("collections", 40);
+    let ctx = b.ctx.clone();
+    let act = |b: &mut Bench, a| {
+        b.app.apply(&ctx, Action::Collection(a));
+        b.frame(vec![]);
+    };
+    act(&mut b, CollectionAction::New(vec![3, 7]));
+    b.frame(vec![Event::Text("My game".into())]);
+    b.key(Key::Enter, Modifiers::COMMAND);
+    let c = b.app.lib.collections[0].id;
+    assert!(b.app.view == View::Collection(c));
+    let raw = |b: &Bench| b.app.lib.collection(c).unwrap().items.iter().map(|i| i.bookmark).collect::<Vec<_>>();
+    assert_eq!(raw(&b), [Some(3), Some(7)]);
+    let folder = b.app.lib.bookmark(3).unwrap().folder_id;
+    assert!(folder.is_some(), "they stay in their folders");
+
+    // A heading above the second, a comment, and one more bookmark from elsewhere (once).
+    act(&mut b, CollectionAction::NewHeading(c, Some(1)));
+    b.frame(vec![Event::Text("Engines".into())]);
+    b.press(Key::Enter);
+    act(&mut b, CollectionAction::Comment(c, 7));
+    b.frame(vec![Event::Text("Start here".into())]);
+    b.key(Key::Enter, Modifiers::COMMAND);
+    act(&mut b, CollectionAction::Add(c, vec![9, 3]));
+    assert_eq!(b.app.toast.as_ref().unwrap().message, "1 bookmark added to \u{201C}My game\u{201D}");
+    assert_eq!(raw(&b), [Some(3), None, Some(7), Some(9)]);
+    assert_eq!(b.app.lib.collection(c).unwrap().items[2].text, "Start here");
+    // A note written here goes into it.
+    b.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+    b.frame(vec![]);
+    b.frame(vec![Event::Text("Line\n".repeat(40))]);
+    b.key(Key::Enter, Modifiers::COMMAND);
+    let note = b.app.lib.notes[0].id;
+    assert_eq!(b.app.visible_ids(), [3, 7, 9, note]);
+
+    act(&mut b, CollectionAction::Arrange { collection: c, drag: Drag::Bookmarks(vec![note]), at: 0 });
+    act(&mut b, CollectionAction::Arrange { collection: c, drag: Drag::Heading(2), at: 1 });
+    assert_eq!(raw(&b), [Some(note), None, Some(3), Some(7), Some(9)]);
+    b.app.search = "collection:game start".into();
+    assert_eq!(b.app.visible_ids(), [7], "comments are searched too");
+    b.app.search.clear();
+
+    // In the Trash it keeps its place; Delete only takes out of the collection.
+    b.app.apply(&ctx, Action::TrashMany(vec![3]));
+    b.frame(vec![]);
+    assert_eq!(b.app.visible_ids(), [note, 7, 9]);
+    b.app.apply(&ctx, Action::RestoreBookmark(3));
+    assert_eq!(b.app.visible_ids(), [note, 3, 7, 9]);
+    b.app.selected = vec![3, 9];
+    b.press(Key::Delete);
+    assert_eq!(b.app.visible_ids(), [note, 7]);
+    assert!(b.app.lib.bookmark(3).is_some() && b.app.selected.is_empty());
+    b.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(b.app.visible_ids(), [note, 3, 7, 9]);
+
+    // To the Trash and back, with everything in it.
+    let before = raw(&b);
+    act(&mut b, CollectionAction::Trash(c));
+    assert!(b.app.view == View::All && b.app.lib.bookmark(7).is_some());
+    b.app.apply(&ctx, Action::Show(View::Trash));
+    b.frame(vec![]);
+    assert_eq!(b.app.trash_contents(), ["1 collection"]);
+    act(&mut b, CollectionAction::Restore(c));
+    assert_eq!(raw(&b), before);
+}
+
+/// Drags with the mouse, from where a row is to where another one is.
+#[test]
+fn dragging_in_a_collection() {
+    let mut b = Bench::new("collection-drag", 10);
+    let ctx = b.ctx.clone();
+    let c = b.app.db.add_collection("Mine", "", 0, &[1, 2, 3]).unwrap();
+    b.app.reload();
+    b.app.apply(&ctx, Action::Show(View::Collection(c)));
+    b.frame(vec![]);
+    b.frame(vec![]);
+    let at = |b: &Bench, id: Id| b.ctx.read_response(egui::Id::unique(("bookmark", id))).unwrap().rect;
+    let (from, to) = (at(&b, 1).center(), at(&b, 3).center_bottom() - Vec2::new(0.0, 5.0));
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    b.frame(vec![Event::PointerMoved(from)]);
+    b.frame(vec![button(from, true)]);
+    b.frame(vec![Event::PointerMoved(from + Vec2::new(0.0, 20.0))]);
+    b.frame(vec![Event::PointerMoved(to)]);
+    b.frame(vec![]);
+    b.frame(vec![button(to, false)]);
+    assert_eq!(b.app.visible_ids(), [2, 3, 1]);
+    assert_eq!(b.app.undo.len(), 1);
 }

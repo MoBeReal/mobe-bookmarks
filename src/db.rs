@@ -112,6 +112,19 @@ pub struct Bookmark {
 }
 
 impl Bookmark {
+    /// A note: a thought of its own, kept like a bookmark but without an address.
+    pub fn is_note(&self) -> bool {
+        self.url.is_empty()
+    }
+
+    /// What to call it: the title, or for a note without one, how its text starts.
+    pub fn name(&self) -> &str {
+        if !self.title.is_empty() || !self.is_note() {
+            return &self.title;
+        }
+        self.notes.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Empty note")
+    }
+
     /// The website this is about (for a copy in the Wayback Machine, the original one).
     pub fn domain(&self) -> String {
         domain_of(self.original_url.as_deref().unwrap_or(&self.url))
@@ -154,18 +167,52 @@ pub struct SavedSearch {
     pub query: String,
 }
 
+/// A page put together by hand about one subject: bookmarks and notes, in the user's own order.
+/// They stay in their folders, and can be in several collections.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Collection {
+    pub id: Id,
+    pub name: String,
+    /// What it is for, in the user's words.
+    pub about: String,
+    /// Index into the theme's tag colours.
+    pub color: usize,
+    /// Everything in it, in order. Includes what is in the Trash now, so it comes back in its place.
+    pub items: Vec<CollectionItem>,
+    /// When it was moved to the Trash (milliseconds), if it is there.
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectionItem {
+    /// None: a heading.
+    pub bookmark: Option<Id>,
+    /// The heading, or what the user wrote about the bookmark in this collection.
+    pub text: String,
+}
+
+impl Collection {
+    pub fn contains(&self, id: Id) -> bool {
+        self.items.iter().any(|i| i.bookmark == Some(id))
+    }
+}
+
 /// Everything the UI needs, loaded in one go.
 #[derive(Default)]
 pub struct Library {
     /// Folders and bookmarks in use (not in the Trash).
     pub folders: Vec<Folder>,
     pub bookmarks: Vec<Bookmark>,
+    /// Notes in use. Kept apart, so nothing that is about links comes across them.
+    pub notes: Vec<Bookmark>,
+    pub collections: Vec<Collection>,
     pub tags: Vec<Tag>,
     pub searches: Vec<SavedSearch>,
-    /// Everything in the Trash.
+    /// Everything in the Trash (notes are among the bookmarks).
     pub trash_folders: Vec<Folder>,
     pub trash_bookmarks: Vec<Bookmark>,
-    /// Where each bookmark is in `bookmarks`, so finding one doesn't search the whole list.
+    pub trash_collections: Vec<Collection>,
+    /// Where each bookmark and note is in `items()`, so finding one doesn't search the whole list.
     index: HashMap<Id, usize>,
 }
 
@@ -176,8 +223,21 @@ impl Library {
     pub fn tag(&self, id: Id) -> Option<&Tag> {
         self.tags.iter().find(|t| t.id == id)
     }
+    /// A bookmark or note in use.
     pub fn bookmark(&self, id: Id) -> Option<&Bookmark> {
-        self.index.get(&id).and_then(|i| self.bookmarks.get(*i))
+        let i = *self.index.get(&id)?;
+        self.bookmarks.get(i).or_else(|| self.notes.get(i - self.bookmarks.len()))
+    }
+    /// Bookmarks and notes.
+    pub fn items(&self) -> impl Iterator<Item = &Bookmark> {
+        self.bookmarks.iter().chain(&self.notes)
+    }
+    pub fn collection(&self, id: Id) -> Option<&Collection> {
+        self.collections.iter().find(|c| c.id == id)
+    }
+    /// The bookmarks and notes in a collection that aren't in the Trash, in its order.
+    pub fn in_collection<'a>(&'a self, c: &'a Collection) -> impl Iterator<Item = &'a Bookmark> {
+        c.items.iter().filter_map(|i| self.bookmark(i.bookmark?))
     }
 
     /// Child folders of `parent` (None = top level), sorted by name.
@@ -257,9 +317,14 @@ impl Library {
         v
     }
 
-    /// Number of bookmarks deleted together with a deleted folder (including its subfolders).
+    /// Number of bookmarks and notes deleted together with a deleted folder.
     pub fn trash_folder_count(&self, id: Id) -> usize {
-        let Some(top) = self.trash_folders.iter().find(|f| f.id == id) else { return 0 };
+        self.trash_folder_items(id).len()
+    }
+
+    /// The bookmarks and notes deleted together with a deleted folder (including its subfolders).
+    pub fn trash_folder_items(&self, id: Id) -> Vec<&Bookmark> {
+        let Some(top) = self.trash_folders.iter().find(|f| f.id == id) else { return Vec::new() };
         let mut ids = vec![id];
         let mut i = 0;
         while i < ids.len() {
@@ -275,7 +340,7 @@ impl Library {
         self.trash_bookmarks
             .iter()
             .filter(|b| b.deleted_at == top.deleted_at && b.folder_id.is_some_and(|f| ids.contains(&f)))
-            .count()
+            .collect()
     }
 
     /// Bookmarks whose link is saved more than once, grouped by normalized link.
@@ -309,10 +374,10 @@ impl Library {
         self.bookmarks.iter().filter(|b| b.id != id && url_key(&b.url) == key).map(|b| b.id).collect()
     }
 
-    /// Number of bookmarks in each folder, including nested subfolders.
+    /// Number of bookmarks and notes in each folder, including nested subfolders.
     pub fn folder_counts(&self) -> HashMap<Id, usize> {
         let mut direct: HashMap<Id, usize> = HashMap::new();
-        for b in &self.bookmarks {
+        for b in self.items() {
             if let Some(f) = b.folder_id {
                 *direct.entry(f).or_default() += 1;
             }
@@ -460,6 +525,31 @@ fn migrate(conn: &Connection) -> rusqlite::Result<bool> {
              PRAGMA user_version = 7;
              COMMIT;",
         )?;
+        version = 7;
+    }
+    if version < 8 {
+        // Version 8 (app 0.14) adds collections. Notes are bookmarks without an address.
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE collections (
+                id         INTEGER PRIMARY KEY,
+                name       TEXT NOT NULL,
+                about      TEXT NOT NULL DEFAULT '',
+                color      INTEGER NOT NULL DEFAULT 0,
+                deleted_at INTEGER
+             );
+             -- Without a bookmark it is a heading.
+             CREATE TABLE collection_items (
+                collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+                position      INTEGER NOT NULL,
+                bookmark_id   INTEGER REFERENCES bookmarks(id) ON DELETE CASCADE,
+                text          TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (collection_id, position)
+             );
+             CREATE INDEX idx_collection_items_bookmark ON collection_items(bookmark_id);
+             PRAGMA user_version = 8;
+             COMMIT;",
+        )?;
     }
     Ok(fresh)
 }
@@ -570,10 +660,55 @@ impl Db {
             })
             .collect::<Vec<Bookmark>>();
 
-        let (trash_bookmarks, bookmarks): (Vec<Bookmark>, Vec<Bookmark>) =
+        let (trash_bookmarks, in_use): (Vec<Bookmark>, Vec<Bookmark>) =
             bookmarks.into_iter().partition(|b: &Bookmark| b.deleted_at.is_some());
-        let index = bookmarks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
-        Ok(Library { folders, bookmarks, tags, searches, trash_folders, trash_bookmarks, index })
+        let (notes, bookmarks): (Vec<Bookmark>, Vec<Bookmark>) = in_use.into_iter().partition(Bookmark::is_note);
+        let index = bookmarks.iter().chain(&notes).enumerate().map(|(i, b)| (b.id, i)).collect();
+        let (trash_collections, collections) =
+            self.load_collections()?.into_iter().partition(|c| c.deleted_at.is_some());
+        Ok(Library {
+            folders,
+            bookmarks,
+            notes,
+            collections,
+            tags,
+            searches,
+            trash_folders,
+            trash_bookmarks,
+            trash_collections,
+            index,
+        })
+    }
+
+    /// All collections, by name.
+    fn load_collections(&self) -> rusqlite::Result<Vec<Collection>> {
+        let mut items: HashMap<Id, Vec<CollectionItem>> = HashMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT collection_id, bookmark_id, text FROM collection_items ORDER BY collection_id, position",
+        )?;
+        let rows =
+            stmt.query_map([], |r| Ok((r.get::<_, Id>(0)?, CollectionItem { bookmark: r.get(1)?, text: r.get(2)? })))?;
+        for row in rows {
+            let (id, item) = row?;
+            items.entry(id).or_default().push(item);
+        }
+        let mut list = self
+            .conn
+            .prepare("SELECT id, name, about, color, deleted_at FROM collections")?
+            .query_map([], |r| {
+                let id = r.get(0)?;
+                Ok(Collection {
+                    id,
+                    name: r.get(1)?,
+                    about: r.get(2)?,
+                    color: r.get::<_, i64>(3)? as usize,
+                    items: items.remove(&id).unwrap_or_default(),
+                    deleted_at: r.get(4)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        list.sort_by_cached_key(|c| (c.name.to_lowercase(), c.id));
+        Ok(list)
     }
 
     // ---- bookmarks ------------------------------------------------------
@@ -971,6 +1106,23 @@ impl Db {
                     params![keep, kept.url, other.id],
                 )?;
                 n += tx.execute("UPDATE bookmarks SET deleted_at = ?1 WHERE id = ?2", [batch, other.id])?;
+                // The kept bookmark takes its place in collections, or gets its comment there.
+                for c in lib.collections.iter().chain(&lib.trash_collections) {
+                    let Some(item) = c.items.iter().find(|i| i.bookmark == Some(other.id)) else { continue };
+                    let there = "SELECT 1 FROM collection_items WHERE collection_id = ?1 AND bookmark_id = ?2";
+                    if !tx.prepare(there)?.exists([c.id, *keep])? {
+                        tx.execute(
+                            "UPDATE collection_items SET bookmark_id = ?1 WHERE collection_id = ?2 AND bookmark_id = ?3",
+                            [*keep, c.id, other.id],
+                        )?;
+                    } else if !item.text.is_empty() {
+                        tx.execute(
+                            "UPDATE collection_items SET text = CASE text WHEN '' THEN ?1 ELSE text || char(10) || ?1 END
+                             WHERE collection_id = ?2 AND bookmark_id = ?3 AND instr(text, ?1) = 0",
+                            params![item.text, c.id, keep],
+                        )?;
+                    }
+                }
             }
             notes.retain(|n| !n.is_empty());
             // Only written if something was added, so the kept note stays exactly as it was typed.
@@ -1016,12 +1168,13 @@ impl Db {
         Ok(Trashed { bookmarks: count, kept })
     }
 
-    /// Moves every bookmark that isn't in a folder to the Trash.
+    /// Moves every bookmark that isn't in a folder to the Trash. Notes don't need a folder: they stay.
     pub fn trash_unsorted(&mut self) -> rusqlite::Result<Trashed> {
         let batch = self.next_batch();
-        let n = self
-            .conn
-            .execute("UPDATE bookmarks SET deleted_at = ?1 WHERE folder_id IS NULL AND deleted_at IS NULL", [batch])?;
+        let n = self.conn.execute(
+            "UPDATE bookmarks SET deleted_at = ?1 WHERE folder_id IS NULL AND deleted_at IS NULL AND url <> ''",
+            [batch],
+        )?;
         Ok(Trashed { bookmarks: n, kept: 0 })
     }
 
@@ -1085,6 +1238,7 @@ impl Db {
         let tx = self.conn.transaction()?;
         let n = tx.execute("DELETE FROM bookmarks WHERE deleted_at IS NOT NULL", [])?;
         tx.execute("DELETE FROM folders WHERE deleted_at IS NOT NULL", [])?;
+        tx.execute("DELETE FROM collections WHERE deleted_at IS NOT NULL", [])?;
         tx.commit()?;
         Ok(n)
     }
@@ -1117,6 +1271,103 @@ impl Db {
                 [into, *tag],
             )?;
             tx.execute("DELETE FROM tags WHERE id = ?1", [tag])?;
+        }
+        tx.commit()
+    }
+
+    // ---- collections ------------------------------------------------------
+
+    /// Creates a collection with these bookmarks in it.
+    pub fn add_collection(&mut self, name: &str, about: &str, color: usize, ids: &[Id]) -> rusqlite::Result<Id> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO collections (name, about, color) VALUES (?1, ?2, ?3)",
+            params![name, about, color as i64],
+        )?;
+        let id = tx.last_insert_rowid();
+        append_items(&tx, id, ids)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn update_collection(&self, id: Id, name: &str, about: &str, color: usize) -> rusqlite::Result<()> {
+        self.conn
+            .execute(
+                "UPDATE collections SET name = ?1, about = ?2, color = ?3 WHERE id = ?4",
+                params![name, about, color as i64, id],
+            )
+            .map(|_| ())
+    }
+
+    /// Adds bookmarks at the end of a collection. Returns how many weren't in it yet.
+    pub fn add_to_collection(&mut self, collection: Id, ids: &[Id]) -> rusqlite::Result<usize> {
+        let tx = self.conn.transaction()?;
+        let n = append_items(&tx, collection, ids)?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Replaces what is in a collection, in this order.
+    pub fn set_collection_items(&mut self, collection: Id, items: &[CollectionItem]) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        write_items(&tx, collection, items)?;
+        tx.commit()
+    }
+
+    /// Moves a collection to the Trash. The bookmarks in it stay where they are.
+    pub fn trash_collection(&mut self, id: Id) -> rusqlite::Result<()> {
+        let batch = self.next_batch();
+        self.conn.execute("UPDATE collections SET deleted_at = ?1 WHERE id = ?2", [batch, id]).map(|_| ())
+    }
+
+    pub fn restore_collection(&self, id: Id) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE collections SET deleted_at = NULL WHERE id = ?1", [id]).map(|_| ())
+    }
+
+    pub fn delete_collection_forever(&self, id: Id) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM collections WHERE id = ?1", [id]).map(|_| ())
+    }
+
+    /// Adds the collections of a JSON export, after its bookmarks. One that exists by name gets
+    /// what it doesn't have yet. What wasn't imported and isn't saved either is left out.
+    pub fn import_collections(&mut self, list: &[crate::importer::ImportedCollection]) -> rusqlite::Result<()> {
+        use crate::importer::ImportedItem;
+        if list.is_empty() {
+            return Ok(());
+        }
+        let lib = self.load()?;
+        let links: HashMap<String, Id> = lib.bookmarks.iter().rev().map(|b| (url_key(&b.url), b.id)).collect();
+        let notes: HashMap<(&str, &str), Id> =
+            lib.notes.iter().map(|n| ((n.title.as_str(), n.notes.as_str()), n.id)).collect();
+        let tx = self.conn.transaction()?;
+        for c in list {
+            let existing = lib.collections.iter().find(|x| x.name.to_lowercase() == c.name.to_lowercase());
+            let mut items = existing.map(|x| x.items.clone()).unwrap_or_default();
+            for item in &c.items {
+                let (bookmark, text) = match item {
+                    ImportedItem::Heading(text) => (None, text),
+                    ImportedItem::Link { url, comment } => (links.get(&url_key(url)).copied(), comment),
+                    ImportedItem::Note { title, text, comment } => {
+                        (notes.get(&(title.as_str(), text.as_str())).copied(), comment)
+                    }
+                };
+                let heading = matches!(item, ImportedItem::Heading(_));
+                let known = items.iter().any(|i| i.bookmark == bookmark && (!heading || i.text == *text));
+                if (heading || bookmark.is_some()) && !known {
+                    items.push(CollectionItem { bookmark, text: text.clone() });
+                }
+            }
+            let id = match existing {
+                Some(x) => x.id,
+                None => {
+                    tx.execute(
+                        "INSERT INTO collections (name, about, color) VALUES (?1, ?2, ?3)",
+                        params![c.name, c.about, c.color as i64],
+                    )?;
+                    tx.last_insert_rowid()
+                }
+            };
+            write_items(&tx, id, &items)?;
         }
         tx.commit()
     }
@@ -1169,9 +1420,13 @@ impl Db {
             positions: HashMap::new(),
         };
         {
-            let mut stmt = tx.prepare("SELECT url FROM bookmarks WHERE deleted_at IS NULL")?;
+            let mut stmt = tx.prepare("SELECT url FROM bookmarks WHERE deleted_at IS NULL AND url <> ''")?;
             for url in stmt.query_map([], |r| r.get::<_, String>(0))? {
                 ctx.keys.insert(url_key(&url?));
+            }
+            let mut stmt = tx.prepare("SELECT title, notes FROM bookmarks WHERE deleted_at IS NULL AND url = ''")?;
+            for key in stmt.query_map([], |r| Ok(note_key(&r.get::<_, String>(0)?, &r.get::<_, String>(1)?)))? {
+                ctx.keys.insert(key?);
             }
             let mut stmt = tx.prepare("SELECT id, name FROM tags")?;
             for row in stmt.query_map([], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, String>(1)?)))? {
@@ -1264,6 +1519,33 @@ impl Db {
     }
 }
 
+/// Adds bookmarks at the end of a collection, except those that are in it. Returns how many.
+fn append_items(tx: &Transaction, collection: Id, ids: &[Id]) -> rusqlite::Result<usize> {
+    let mut n = 0;
+    for id in ids {
+        n += tx.execute(
+            "INSERT INTO collection_items (collection_id, position, bookmark_id)
+             SELECT ?1, (SELECT IFNULL(MAX(position), -1) + 1 FROM collection_items WHERE collection_id = ?1), ?2
+             WHERE NOT EXISTS (SELECT 1 FROM collection_items WHERE collection_id = ?1 AND bookmark_id = ?2)",
+            [collection, *id],
+        )?;
+    }
+    Ok(n)
+}
+
+/// Replaces what is in a collection. Bookmarks that no longer exist are left out.
+pub(crate) fn write_items(tx: &Transaction, collection: Id, items: &[CollectionItem]) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM collection_items WHERE collection_id = ?1", [collection])?;
+    let mut stmt = tx.prepare(
+        "INSERT INTO collection_items (collection_id, position, bookmark_id, text)
+         SELECT ?1, ?2, ?3, ?4 WHERE ?3 IS NULL OR EXISTS (SELECT 1 FROM bookmarks WHERE id = ?3)",
+    )?;
+    for (i, item) in items.iter().enumerate() {
+        stmt.execute(params![collection, i as i64, item.bookmark, item.text])?;
+    }
+    Ok(())
+}
+
 pub struct ImportOptions<'a> {
     /// Put everything inside a top-level folder with this name (merged if it already exists).
     pub container: Option<&'a str>,
@@ -1276,6 +1558,8 @@ pub struct ImportOptions<'a> {
 #[derive(Default, Debug)]
 pub struct ImportReport {
     pub added: usize,
+    /// Notes among them.
+    pub notes: usize,
     pub duplicates: usize,
     /// Browser-internal links (javascript:, chrome://, opera://…) that were left out.
     pub unsupported: usize,
@@ -1350,17 +1634,18 @@ fn import_nodes(tx: &Transaction, nodes: &[Node], folder: Option<Id>, ctx: &mut 
                 added += n;
             }
             Node::Link(link) => {
-                let url = link.url.trim();
-                if !is_supported_url(url) {
+                let url = if link.is_note { "" } else { link.url.trim() };
+                if !link.is_note && !is_supported_url(url) {
                     ctx.report.unsupported += 1;
                     continue;
                 }
-                let key = url_key(url);
+                let key = if link.is_note { note_key(&link.title, &link.notes) } else { url_key(url) };
                 if ctx.skip_duplicates && ctx.keys.contains(&key) {
                     ctx.report.duplicates += 1;
                     continue;
                 }
                 let title = if link.title.trim().is_empty() { domain_of(url) } else { link.title.trim().to_string() };
+                ctx.report.notes += usize::from(link.is_note);
                 let position = match ctx.positions.get_mut(&folder) {
                     Some(p) => {
                         *p += 1;
@@ -1426,6 +1711,11 @@ fn import_nodes(tx: &Transaction, nodes: &[Node], folder: Option<Id>, ctx: &mut 
 pub fn is_supported_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     ["http://", "https://", "ftp://", "file://"].iter().any(|p| lower.starts_with(p))
+}
+
+/// Like `url_key`, for notes: the same title and text.
+pub fn note_key(title: &str, text: &str) -> String {
+    format!("note\n{}\n{}", title.trim(), text)
 }
 
 /// A normalized form of a link used to spot duplicates: ignores http vs https, "www.",
@@ -1617,6 +1907,13 @@ mod tests {
         };
         db.save_offline(loose, &copy).unwrap();
 
+        // In one collection only the copy that goes, in the other both.
+        let one = db.add_collection("One", "", 0, &[single, loose]).unwrap();
+        let both = db.add_collection("Two", "", 0, &[filed, loose]).unwrap();
+        let comments = [(filed, "mine"), (loose, "theirs")]
+            .map(|(id, text)| CollectionItem { bookmark: Some(id), text: text.into() });
+        db.set_collection_items(both, &comments).unwrap();
+
         let before = db.load().unwrap();
         let groups = before.copies_to_merge();
         assert_eq!(groups.len(), 1);
@@ -1633,6 +1930,8 @@ mod tests {
         assert_eq!(b.notes, "second\n\nfirst");
         assert_eq!((b.read_state, b.folder_id), (ReadState::Unread, Some(folder)));
         assert_eq!(db.offline_copies().unwrap()[&filed].url, b.url, "the offline copy is kept");
+        assert_eq!(after.collection(one).unwrap().items[1].bookmark, Some(filed), "it takes its place");
+        assert_eq!(after.collection(both).unwrap().items[0].text, "mine\ntheirs");
         assert!(after.bookmark(loose).is_none() && after.bookmark(third).is_none() && after.bookmark(single).is_some());
         assert!(after.copies_to_merge().is_empty());
 
@@ -1641,6 +1940,7 @@ mod tests {
         assert_eq!(lib.bookmark(filed).unwrap().notes, "second ");
         assert_eq!(lib.bookmark(filed).unwrap().tag_ids, [t2]);
         assert_eq!(lib.duplicate_groups().len(), 1);
+        assert_eq!(lib.collections, before.collections);
     }
 
     #[test]

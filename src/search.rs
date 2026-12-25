@@ -1,5 +1,6 @@
 //! The search box: words in any order, "exact phrases", -exclusions, and filters such as
-//! `tag:gaming`, `folder:news`, `site:cbc.ca`, `title:`, `note:`, `page:` and `is:broken`.
+//! `tag:gaming`, `folder:news`, `collection:trip`, `site:cbc.ca`, `title:`, `note:`, `page:` and
+//! `is:broken`. Finds bookmarks and notes.
 //! Capitals and accents don't matter ("cafe" finds "Café").
 //!
 //! Words are also looked for in the text of the offline copies, where they have to be at the
@@ -24,6 +25,7 @@ enum State {
     Unsorted,
     Untagged,
     Offline,
+    Note,
 }
 
 /// The first name of each state is the one shown in the help.
@@ -42,11 +44,12 @@ const STATES: &[(&str, State)] = &[
     ("unsorted", State::Unsorted),
     ("untagged", State::Untagged),
     ("offline", State::Offline),
+    ("note", State::Note),
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Test {
-    /// In the title, address, notes, a tag or the offline copy.
+    /// In the title, address, notes, a tag, a comment in a collection or the offline copy.
     Anywhere(String),
     Title(String),
     Note(String),
@@ -54,6 +57,7 @@ enum Test {
     Page(String),
     Tag(String),
     Folder(String),
+    Collection(String),
     Site(String),
     /// None: a period that isn't understood, which nothing matches.
     Added(Option<Range>),
@@ -176,11 +180,12 @@ fn parse(text: &str) -> Vec<Term> {
         let filter = if quoted { None } else { piece.split_once(':') };
         let test = match filter {
             Some((
-                "tag" | "folder" | "site" | "title" | "note" | "notes" | "page" | "is" | "added",
+                "tag" | "folder" | "collection" | "site" | "title" | "note" | "notes" | "page" | "is" | "added",
                 "" | "<" | ">",
             )) => continue, // still typing
             Some(("tag", v)) => Test::Tag(v.into()),
             Some(("folder", v)) => Test::Folder(v.into()),
+            Some(("collection", v)) => Test::Collection(v.into()),
             Some(("site", v)) => Test::Site(v.trim_start_matches("www.").into()),
             Some(("title", v)) => Test::Title(v.into()),
             Some(("note" | "notes", v)) => Test::Note(v.into()),
@@ -213,6 +218,8 @@ struct Row<'a> {
     title: String,
     url: String,
     notes: String,
+    /// The names of the collections it is in, and what is written about it there.
+    collections: Vec<(String, String)>,
 }
 
 /// A library made ready for searching; worth keeping to run several searches.
@@ -224,11 +231,24 @@ pub struct Index<'a> {
 
 impl<'a> Index<'a> {
     pub fn new(lib: &'a Library) -> Self {
+        let mut collections: HashMap<Id, Vec<(String, String)>> = HashMap::new();
+        for c in &lib.collections {
+            for item in &c.items {
+                if let Some(id) = item.bookmark {
+                    collections.entry(id).or_default().push((fold(&c.name), fold(&item.text)));
+                }
+            }
+        }
         Index {
             rows: lib
-                .bookmarks
-                .iter()
-                .map(|b| Row { bookmark: b, title: fold(&b.title), url: fold(&b.url), notes: fold(&b.notes) })
+                .items()
+                .map(|b| Row {
+                    bookmark: b,
+                    title: fold(&b.title),
+                    url: fold(&b.url),
+                    notes: fold(&b.notes),
+                    collections: collections.remove(&b.id).unwrap_or_default(),
+                })
                 .collect(),
             tags: lib.tags.iter().map(|t| (t.id, fold(&t.name))).collect(),
             folders: lib.folders.iter().map(|f| (f.id, fold(&lib.folder_path(f.id)))).collect(),
@@ -251,7 +271,9 @@ impl<'a> Index<'a> {
         for t in terms {
             let hit = match &t.test {
                 Test::Anywhere(v) => {
-                    if row.title.contains(v) || row.url.contains(v) || row.notes.contains(v) || tagged(v) {
+                    let commented = || row.collections.iter().any(|(_, comment)| comment.contains(v));
+                    if row.title.contains(v) || row.url.contains(v) || row.notes.contains(v) || tagged(v) || commented()
+                    {
                         true
                     } else if !t.exclude && on_page(v) {
                         in_page.get_or_insert_with(|| v.clone());
@@ -271,6 +293,7 @@ impl<'a> Index<'a> {
                 Test::Note(v) => row.notes.contains(v),
                 Test::Tag(v) => tagged(v),
                 Test::Folder(v) => b.folder_id.and_then(|f| self.folders.get(&f)).is_some_and(|p| p.contains(v)),
+                Test::Collection(v) => row.collections.iter().any(|(name, _)| name.contains(v)),
                 Test::Site(v) => fold(&b.domain()).contains(v),
                 Test::Added(range) => range.is_some_and(|r| r.contains(b.added_at)),
                 Test::Is(Some(State::Offline)) => page.is_some(),
@@ -290,11 +313,12 @@ fn is(b: &Bookmark, state: State) -> bool {
         State::Moved => b.link_status == LinkStatus::Moved,
         State::Uncertain => b.link_status == LinkStatus::Uncertain,
         State::Working => b.link_status == LinkStatus::Ok,
-        State::Unchecked => b.link_status == LinkStatus::Unchecked,
+        State::Unchecked => b.link_status == LinkStatus::Unchecked && !b.is_note(),
         State::Unread => b.read_state == ReadState::Unread,
         State::Read => b.read_state == ReadState::Read,
-        State::Unsorted => b.folder_id.is_none(),
+        State::Unsorted => b.folder_id.is_none() && !b.is_note(),
         State::Untagged => b.tag_ids.is_empty(),
+        State::Note => b.is_note(),
         State::Offline => false, // answered from the copies
     }
 }
@@ -303,10 +327,10 @@ fn is(b: &Bookmark, state: State) -> bool {
 pub const HELP: &str = "Words can be in any order. You can also use:\n\
     \"exact words\"     words side by side\n\
     -word     leave out what matches\n\
-    tag:gaming     folder:news     site:cbc.ca\n\
+    tag:gaming     folder:news     collection:trip     site:cbc.ca\n\
     title:word     note:word\n\
     page:word     only in the text of offline copies\n\
-    is:unread     is:read     is:unsorted     is:untagged     is:offline\n\
+    is:note     is:unread     is:read     is:unsorted     is:untagged     is:offline\n\
     is:broken     is:moved     is:working     is:unchecked\n\
     added:week     added:30d     added:>6m  (longer ago)\n\
     Names with spaces need quotes: tag:\"to try\"";
