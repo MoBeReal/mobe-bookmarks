@@ -200,6 +200,9 @@ impl BookmarkApp {
                                     }
                                 });
                             }
+                            if !self.tags_on(&ids).is_empty() {
+                                ui.menu_button("Remove tag", |ui| self.untag_menu(ui, &ids, actions));
+                            }
                             if ui.button(RichText::new("Trash").color(c.danger)).clicked() {
                                 actions.push(Action::TrashMany(ids.clone()));
                             }

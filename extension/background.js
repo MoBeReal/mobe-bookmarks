@@ -22,6 +22,24 @@ function ask(message) {
 
 const isWebPage = (url) => /^https?:\/\//i.test(url || "");
 
+// ---- keeping up with the app ------------------------------------------------
+
+/** After an update, the app puts newer files in this extension's folder: load them. */
+async function loadNewFiles() {
+  const answer = await ask({ cmd: "hello" });
+  const newer = answer.ok && answer.extension;
+  if (!newer || newer === chrome.runtime.getManifest().version) return;
+  // Once for each version: if this extension was loaded from another folder, reloading changes nothing.
+  const { triedToLoad } = await chrome.storage.local.get("triedToLoad");
+  if (triedToLoad === newer) return;
+  // Not under an open save window; then it is done the next time.
+  const windows = await chrome.runtime.getContexts({ contextTypes: ["POPUP"] });
+  if (windows.length) return;
+  await chrome.storage.local.set({ triedToLoad: newer });
+  chrome.runtime.reload();
+}
+loadNewFiles(); // the browser starts this script anew each time it is needed
+
 // ---- right-click menu -----------------------------------------------------
 
 chrome.runtime.onInstalled.addListener(() => {

@@ -14,7 +14,6 @@ pub const EXTENSION_ID: &str = "eoghclbnnfjdpihicicdgeefgflbpmfk";
 
 /// The extension's files, built into the app so it can always install the matching version.
 const EXTENSION_FILES: &[(&str, &[u8])] = &[
-    ("manifest.json", include_bytes!("../extension/manifest.json")),
     ("background.js", include_bytes!("../extension/background.js")),
     ("popup.html", include_bytes!("../extension/popup.html")),
     ("popup.css", include_bytes!("../extension/popup.css")),
@@ -23,6 +22,8 @@ const EXTENSION_FILES: &[(&str, &[u8])] = &[
     ("icons/icon32.png", include_bytes!("../extension/icons/icon32.png")),
     ("icons/icon48.png", include_bytes!("../extension/icons/icon48.png")),
     ("icons/icon128.png", include_bytes!("../extension/icons/icon128.png")),
+    // Last: once it is there, the extension loads its new files.
+    ("manifest.json", include_bytes!("../extension/manifest.json")),
 ];
 
 const HELPER_EXE: &str = if cfg!(windows) { "mobe-bookmarks-host.exe" } else { "mobe-bookmarks-host" };
@@ -74,6 +75,13 @@ pub fn write_extension(dir: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The version of the extension's files that are in the folder now.
+pub fn installed_extension() -> Option<String> {
+    let manifest = std::fs::read(extension_dir().join("manifest.json")).ok()?;
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest).ok()?;
+    Some(manifest.get("version")?.as_str()?.to_string())
 }
 
 /// The description browsers read to find and allow the helper.

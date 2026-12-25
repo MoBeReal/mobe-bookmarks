@@ -67,7 +67,11 @@ fn error(message: impl Into<String>) -> Value {
 pub fn handle(db: &mut Db, request: &Value) -> Value {
     let cmd = request.get("cmd").and_then(Value::as_str).unwrap_or("");
     let result = match cmd {
-        "hello" => Ok(json!({ "ok": true, "app": crate::APP_NAME, "version": env!("CARGO_PKG_VERSION") })),
+        "hello" => Ok(json!({
+            "ok": true, "app": crate::APP_NAME, "version": env!("CARGO_PKG_VERSION"),
+            // So the extension can tell that the app has replaced its files with newer ones.
+            "extension": crate::browsers::installed_extension(),
+        })),
         "lookup" => lookup(db, request),
         "info" => info(db, request),
         "save" => save(db, request),
@@ -347,7 +351,7 @@ fn save_tabs(db: &mut Db, request: &Value) -> Answer {
 }
 
 /// Searches the bookmarks, as the app's search box does. Pages with the words in their title
-/// come first, then the newest.
+/// come first, then the newest; those with the words only in their offline copy come last.
 fn search(db: &Db, request: &Value) -> Answer {
     let query = str_field(request, "query");
     let limit = request.get("limit").and_then(Value::as_u64).unwrap_or(20).clamp(1, 50) as usize;
@@ -355,12 +359,14 @@ fn search(db: &Db, request: &Value) -> Answer {
     if query.is_empty() {
         return Ok(json!({ "ok": true, "total": 0, "results": [] }));
     }
-    let mut found: Vec<&db::Bookmark> =
-        crate::search::run(&lib, query).into_iter().filter(|b| db::is_supported_url(&b.url)).collect();
+    let pages = crate::pagetext::for_searching(db);
+    let mut found = crate::search::Index::new(&lib).find(query, &pages);
+    found.retain(|h| db::is_supported_url(&h.bookmark.url));
     let words: Vec<String> = crate::search::fold(query).split_whitespace().map(str::to_string).collect();
-    found.sort_by_cached_key(|b| {
+    found.sort_by_cached_key(|h| {
+        let b = h.bookmark;
         let title = crate::search::fold(&b.title);
-        (!words.iter().all(|w| title.contains(w)), std::cmp::Reverse((b.added_at, b.id)))
+        (h.in_page.is_some(), !words.iter().all(|w| title.contains(w)), std::cmp::Reverse((b.added_at, b.id)))
     });
     let total = found.len();
     found.truncate(limit);
@@ -371,7 +377,8 @@ fn search(db: &Db, request: &Value) -> Answer {
     };
     let results: Vec<Value> = found
         .iter()
-        .map(|b| {
+        .map(|h| {
+            let b = h.bookmark;
             // The browser takes answers of up to 1 MB: very large icons are left out.
             let icon = icons.get(&b.domain()).and_then(Option::as_ref).filter(|png| png.len() < 12_000).map(|png| {
                 format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png))
@@ -384,6 +391,7 @@ fn search(db: &Db, request: &Value) -> Answer {
                 "tags": b.tag_ids.iter().filter_map(|t| lib.tag(*t)).map(|t| t.name.as_str()).take(10).collect::<Vec<_>>(),
                 "broken": b.link_status == db::LinkStatus::Broken,
                 "icon": icon,
+                "in_page": h.in_page.is_some(),
             })
         })
         .collect();

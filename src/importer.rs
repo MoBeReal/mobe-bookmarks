@@ -713,6 +713,16 @@ pub fn json_tag_colors(path: &Path) -> HashMap<String, usize> {
         .collect()
 }
 
+/// Saved searches stored in a JSON export: (name, what to search for).
+pub fn json_searches(path: &Path) -> Vec<(String, String)> {
+    let Some(v) = fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return Vec::new() };
+    let list = v.get("searches").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    list.iter()
+        .filter_map(|s| Some((s.get("name")?.as_str()?.to_string(), s.get("search")?.as_str()?.to_string())))
+        .filter(|(name, search)| !name.trim().is_empty() && !search.trim().is_empty())
+        .collect()
+}
+
 /// A forgiving parser for the Netscape bookmark format:
 /// `<DT><H3>Folder</H3><DL><p> … </DL>` for folders and `<DT><A HREF="…">Title</A>` for links.
 pub fn parse_html(text: &str) -> Vec<Node> {

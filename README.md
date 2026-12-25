@@ -14,6 +14,29 @@ signed); choose **More info → Run anyway**.
 
 To build it yourself instead, see [Build and run](#build-and-run).
 
+## Version 0.13: updates by itself, finds more, tidier tags
+
+- **Install updates from the app.** When a new version is out, click *Update available* at the bottom
+  of the sidebar, then **Install and restart**. The app downloads the release from GitHub, checks that
+  it arrived intact (SHA-256), backs up your bookmarks, puts the new files in place of the old ones and
+  opens again. If anything goes wrong, the version you have stays. This works for the versions
+  *after* 0.13; this one still has to be unzipped by hand.
+- **The extension keeps up too.** After an update it loads its new files by itself. (One last time by
+  hand: click its reload arrow on the browser's extensions page after installing 0.13.) Keep
+  **Developer mode** on there: without it, browsers switch off extensions loaded from a folder.
+- **Merge tags.** Right-click a tag and choose *Merge with other tags…*: pick the ones that mean the
+  same thing, and their bookmarks get the tag you keep.
+- **Remove a tag from several bookmarks at once:** select them, then **Remove tag** in the bar at the
+  bottom, or right-click.
+- **Search inside offline copies.** The search box, and the one in the extension, also look in the text
+  of the pages saved for reading offline. Those results come last, under their own heading, with the
+  words around what was found. There, a word has to start with what you typed ("art" doesn't find
+  "start"). `page:word` looks only in that text, `is:offline` lists the pages that have a copy, and
+  `-word` ignores it (`-page:word` doesn't).
+- **Saved searches.** *Save search…*, next to the results, keeps a search in the sidebar with the
+  number of bookmarks it finds now. Right-click it to change or delete it.
+- All of these can be undone with Ctrl+Z (apart from the update). JSON exports include saved searches.
+
 ## Version 0.12: safer, and easier to put right
 
 - **Undo for more than the Trash.** **Ctrl+Z** now also undoes moving, tagging, reordering, editing,
@@ -296,8 +319,8 @@ can be downloaded from the run's page for 30 days. To publish a release:
 3. Tag the version and push the tag:
 
    ```
-   git tag v0.12.0
-   git push origin v0.12.0
+   git tag v0.13.0
+   git push origin v0.13.0
    ```
 
 GitHub then builds both programs and publishes a release named after the tag, with the zip
@@ -312,7 +335,8 @@ One SQLite file:
 - Linux: `~/.local/share/MoBe Bookmarks/bookmarks.db`
 
 **Export & backups… → Open data folder** opens it. The window's size and position are in `window.ron`,
-next to it. To back up your bookmarks, copy that file
+next to it. The searchable text of the offline copies is in `Offline copies\text.db`; it is made again if you
+delete it. To back up your bookmarks, copy that file
 while the app is closed. To use a different file, set the `MOBE_BOOKMARKS_DB` environment variable.
 
 ## Keyboard shortcuts
@@ -341,11 +365,13 @@ Double-click a bookmark to open it. Right-click bookmarks, folders and tags for 
 - `src/bridge.rs`: the helper's requests (look up, save, edit, remove a page)
 - `src/search.rs`: the search box's words and filters
 - `src/suggest.rs`: tag suggestions
+- `src/pagetext.rs`: the text of the offline copies, for searching
+- `src/app/searches_ui.rs`, `src/app/tags_ui.rs`: saved searches; merging and removing tags
 - `src/undo.rs`: undo and redo
 - `src/wayback.rs`, `src/app/rescue_ui.rs`: finding copies of dead pages in the Wayback Machine
 - `src/offline.rs`, `src/app/offline_ui.rs`: offline copies of pages
 - `src/glass.rs`, `src/app/settings_ui.rs`: glass effects, and the Settings dialog
-- `src/updates.rs`, `src/app/update_ui.rs`: checking GitHub for a new version
+- `src/updates.rs`, `src/app/update_ui.rs`: checking GitHub for a new version, and installing it
 - `src/app/ui_tests.rs`: tests that run the real interface without a window
 - `src/browsers.rs`: Connect browsers: installs the extension's files and registers the helper
 - `assets/`: the icon; `assets/draw_icon.py` draws it, `build.rs` puts it in the Windows .exe

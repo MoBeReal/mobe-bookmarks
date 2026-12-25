@@ -150,6 +150,7 @@ pub enum Icon {
     Browser,
     Calendar,
     Settings,
+    Search,
 }
 
 pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
@@ -239,6 +240,10 @@ pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
                 p.line_segment([pt(-7.0, y), pt(7.0, y)], st);
                 p.circle_filled(pt(x, y), 2.3, color);
             }
+        }
+        Icon::Search => {
+            p.circle_stroke(pt(-1.5, -1.5), 4.8, st);
+            p.line_segment([pt(2.0, 2.0), pt(6.5, 6.5)], Stroke::new(1.8, color));
         }
         Icon::Calendar => {
             p.rect_stroke(

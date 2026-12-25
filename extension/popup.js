@@ -603,7 +603,7 @@ function resultRow(b, i) {
   title.textContent = b.title || b.url;
   const where = document.createElement("div");
   where.className = "result-where";
-  where.textContent = [b.site, b.folder, ...b.tags.map((t) => `#${t}`)].filter(Boolean).join("  \u00b7  ");
+  where.textContent = [b.site, b.in_page && "in the text of the page", b.folder, ...b.tags.map((t) => `#${t}`)].filter(Boolean).join("  \u00b7  ");
   text.append(title, where);
   row.append(icon, text);
   if (b.broken) {

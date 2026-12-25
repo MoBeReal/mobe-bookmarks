@@ -68,6 +68,7 @@ impl BookmarkApp {
                         let _ = std::fs::remove_file(offline::folder(self.db.path()).join(file));
                     }
                     self.offline.insert(id, copy);
+                    self.page_words.stale = true;
                 }
                 Ok(false) => {} // deleted for good meanwhile; the file goes at the next start
                 Err(e) => self.notify_error(format!("Could not save: {e}")),
@@ -89,12 +90,14 @@ impl BookmarkApp {
         } else {
             let _ = self.db.forget_offline(id);
             self.offline.remove(&id);
+            self.page_words.stale = true;
             self.notify_error("The offline copy is no longer there");
         }
     }
 
     pub(super) fn delete_offline_copy(&mut self, id: Id) {
         if let Some(c) = self.offline.remove(&id) {
+            self.page_words.stale = true;
             let _ = self.db.forget_offline(id);
             if let Some(file) = c.file {
                 let _ = std::fs::remove_file(offline::folder(self.db.path()).join(file));
@@ -124,6 +127,7 @@ impl BookmarkApp {
         }
         offline::clean(&dir, &copies);
         self.offline = copies;
+        self.page_words.stale = true;
         self.offline_requested.clear();
         self.offline_revision = None;
     }
