@@ -90,6 +90,13 @@ impl BookmarkApp {
                     .color(c.text_3),
             );
         }
+        if self.vault_name.is_some() {
+            let text = format!(
+                "\u{201C}{}\u{201D} isn\u{2019}t exported. Backups have it, encrypted.",
+                super::short(self.protected_name())
+            );
+            ui.label(RichText::new(text).size(12.5).color(c.text_3));
+        }
         let scope = match (st.folder, st.only_folder) {
             (Some(id), true) => Scope::Folder(id),
             _ => Scope::All,
@@ -200,6 +207,11 @@ impl BookmarkApp {
                                 .size(13.0)
                                 .color(c.text),
                             );
+                            if self.vault_name.is_some() {
+                                let text = "If the backup has a protected folder, it replaces the one you have now, \
+                                            and opens with the PIN it had then.";
+                                ui.label(RichText::new(text).size(13.0).color(c.text));
+                            }
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 if widgets::danger_button(ui, "Restore this backup").clicked() {
@@ -300,7 +312,10 @@ impl BookmarkApp {
 
         if let Some(i) = restore {
             let backup = st.list[i].clone();
-            if let Err(e) = backups::make(&self.db, Reason::BeforeRestore) {
+            self.lock_protected();
+            if self.vault.is_some() {
+                st.message = Some(("The protected folder could not be saved. Nothing was restored.".into(), true));
+            } else if let Err(e) = backups::make(&self.db, Reason::BeforeRestore) {
                 st.message = Some((format!("{e}. Nothing was restored."), true));
             } else {
                 let r = self.db.restore_from(&backup.path);
@@ -310,6 +325,7 @@ impl BookmarkApp {
                     let folder = second.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
                     let _ = self.db.set_setting(backups::SECOND_FOLDER, &folder);
                     self.second_copy.start(&self.db);
+                    self.vault_name = self.db.vault_name().ok().flatten();
                     self.load_new_broken();
                     self.tidy_offline();
                     self.view = View::All;

@@ -13,6 +13,7 @@ use crate::db::{self, Bookmark, BookmarkInput, Db, Id, Library, LinkStatus, Read
 use crate::search::days_ago;
 use crate::theme;
 use crate::undo::Change;
+use crate::vault::What;
 use crate::widgets::{self, Icon, NavItem};
 
 mod backup_ui;
@@ -26,6 +27,7 @@ mod import_ui;
 mod links_ui;
 mod notes_ui;
 mod offline_ui;
+mod protected_ui;
 mod rescue_ui;
 mod searches_ui;
 mod settings_ui;
@@ -291,6 +293,7 @@ enum Dialog {
     Updates,
     Settings,
     Rescue(Box<rescue_ui::RescueState>),
+    Protected(Box<protected_ui::ProtectedForm>),
 }
 
 #[derive(Clone, Copy)]
@@ -311,6 +314,8 @@ enum DeleteTarget {
     FolderForever(Id),
     CollectionForever(Id),
     EmptyTrash,
+    /// Not a delete: moves `BookmarkApp::moving` into the protected folder, or out of it.
+    Moving,
 }
 
 /// What is being dragged.
@@ -332,6 +337,7 @@ enum DropTarget {
     TopLevel,
     Tag(Id),
     Collection(Id),
+    Protected,
 }
 
 /// Things the user asked for while the UI was being drawn; applied afterwards.
@@ -416,6 +422,14 @@ enum Action {
     OpenOffline(Id),
     SaveOffline(Vec<Id>),
     DeleteOffline(Id),
+    OpenProtected,
+    LockProtected,
+    /// From the protected folder back to the rest.
+    LeaveProtected,
+    ProtectedSettings,
+    /// Move something into the protected folder, or out of it.
+    Protect(What),
+    Unprotect(What),
 }
 
 struct Toast {
@@ -486,6 +500,15 @@ enum Step {
 }
 
 pub struct BookmarkApp {
+    ctx: egui::Context,
+    /// The name of the protected folder, if there is one, and the folder itself while it is unlocked.
+    vault_name: Option<String>,
+    vault: Option<protected_ui::OpenFolder>,
+    /// Set in the app that draws the protected folder, not in the main one.
+    inside: Option<protected_ui::Inside>,
+    /// What a "Move?" question is about, and what moves in once the PIN dialog is gone.
+    moving: Option<What>,
+    after_dialog: Option<What>,
     db: Db,
     lib: Library,
     /// Goes up each time `lib` is loaded again.
@@ -595,6 +618,10 @@ impl BookmarkApp {
     /// The app without its background work (also used by the tests).
     fn with_db(ctx: &egui::Context, db: Db) -> Self {
         theme::install_fonts(ctx);
+        Self::build(ctx, db)
+    }
+
+    fn build(ctx: &egui::Context, db: Db) -> Self {
         let theme_choice = theme::ThemeChoice::from_key(&db.setting("theme").unwrap_or_default());
         let sort = Sort::from_key(&db.setting("sort").unwrap_or_default());
         let recent = RecentPeriod::from_key(&db.setting("recent").unwrap_or_default());
@@ -610,6 +637,12 @@ impl BookmarkApp {
         let (auto_check, offline_on) = (on("auto_check"), on("offline"));
         let offline = db.offline_copies().unwrap_or_default();
         let mut app = Self {
+            ctx: ctx.clone(),
+            vault_name: db.vault_name().ok().flatten(),
+            vault: None,
+            inside: None,
+            moving: None,
+            after_dialog: None,
             db,
             lib,
             revision: 0,
@@ -727,6 +760,9 @@ impl BookmarkApp {
 
     /// Makes a safety backup; a failure is reported but doesn't block what follows.
     fn backup_before(&mut self, reason: crate::backups::Reason) {
+        if self.back_up_outside() {
+            return;
+        }
         if let Err(e) = crate::backups::make(&self.db, reason) {
             self.notify_error(e);
         }
@@ -931,6 +967,8 @@ impl BookmarkApp {
                 .collect()
         } else {
             match self.view {
+                // Few enough in there to show the notes too.
+                View::All if self.inside.is_some() => self.lib.items().collect(),
                 View::All => self.lib.bookmarks.iter().collect(),
                 View::Recent => {
                     // Always newest first, so the day groups read from today backwards.
@@ -1017,7 +1055,7 @@ impl BookmarkApp {
             return self.current_search().map_or("Search results".into(), |s| s.name.clone());
         }
         match self.view {
-            View::All => "All bookmarks".into(),
+            View::All => self.inside.as_ref().map_or("All bookmarks".into(), |i| i.name.clone()),
             View::Recent => "Recently added".into(),
             View::ReadLater => "Read later".into(),
             View::Unsorted => "Unsorted".into(),
@@ -1044,6 +1082,14 @@ impl BookmarkApp {
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+            if let Some(inside) = &self.inside {
+                ui.painter().rect_filled(rect, CornerRadius::same(7), theme::p().accent);
+                widgets::paint_icon(ui.painter(), rect.center(), Icon::Unlocked, Color32::WHITE);
+                let w = ui.available_width() - 8.0;
+                let name = widgets::truncated(ui, &inside.name, theme::semibold(16.0), theme::p().text, w);
+                ui.label(name);
+                return;
+            }
             if let Some(logo) = &self.logo {
                 let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
                 ui.painter().image(logo.id(), rect.expand(2.0), whole, Color32::WHITE);
@@ -1051,6 +1097,12 @@ impl BookmarkApp {
             ui.label(RichText::new("MoBe Bookmarks").font(theme::semibold(16.0)).color(theme::p().text));
         });
         ui.add_space(14.0);
+        if self.inside.is_some() {
+            if footer_row(ui, Icon::Back, "Back to all bookmarks", "") {
+                actions.push(Action::LeaveProtected);
+            }
+            ui.add_space(8.0);
+        }
 
         let searching = !self.search.trim().is_empty();
         let unread = self.lib.bookmarks.iter().filter(|b| b.read_state == ReadState::Unread).count();
@@ -1080,7 +1132,11 @@ impl BookmarkApp {
                 self.handle_drop(&r.row, t, actions);
             }
         };
-        nav(ui, Icon::Bookmark, "All bookmarks", self.lib.bookmarks.len(), View::All, None);
+        if self.inside.is_some() {
+            nav(ui, Icon::Bookmark, "Everything", self.lib.items().count(), View::All, None);
+        } else {
+            nav(ui, Icon::Bookmark, "All bookmarks", self.lib.bookmarks.len(), View::All, None);
+        }
         let since = self.recent.since();
         let recent = self.lib.bookmarks.iter().filter(|b| b.added_at >= since).count();
         nav(ui, Icon::Calendar, "Recently added", recent, View::Recent, None);
@@ -1099,8 +1155,12 @@ impl BookmarkApp {
             nav(ui, Icon::Unlink, "Link check", problems, View::Links, None);
         }
         nav(ui, Icon::Trash, "Trash", self.lib.trash_bookmarks.len(), View::Trash, Some(DropTarget::Trash));
+        // Above the folders, so it is in reach however many there are.
+        if self.inside.is_none() {
+            self.protected_row(ui, drag.as_deref(), actions);
+        }
 
-        let footer_h = 184.0;
+        let footer_h = if self.inside.is_some() { 84.0 } else { 184.0 };
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .max_height((ui.available_height() - footer_h).max(60.0))
@@ -1162,6 +1222,15 @@ impl BookmarkApp {
 
         // Footer
         ui.separator();
+        if self.inside.is_some() {
+            if footer_row(ui, Icon::Settings, "Protected folder settings…", "") {
+                actions.push(Action::ProtectedSettings);
+            }
+            if footer_row(ui, Icon::Locked, "Lock now", "Ctrl+L") {
+                actions.push(Action::LockProtected);
+            }
+            return;
+        }
         let r = widgets::nav_item(
             ui,
             NavItem {
@@ -1244,7 +1313,7 @@ impl BookmarkApp {
             (Some(Drag::Bookmarks(ids)), DropTarget::Collection(c)) => {
                 self.lib.collection(c).is_some_and(|c| ids.iter().any(|id| !c.contains(*id)))
             }
-            (Some(Drag::Bookmarks(_)), DropTarget::Trash | DropTarget::Tag(_)) => true,
+            (Some(Drag::Bookmarks(_)), DropTarget::Trash | DropTarget::Tag(_) | DropTarget::Protected) => true,
             (Some(Drag::Folder(src)), DropTarget::Folder(dst)) => {
                 *src != dst
                     && !self.lib.descendants(*src).contains(&dst)
@@ -1253,7 +1322,7 @@ impl BookmarkApp {
             (Some(Drag::Folder(src)), DropTarget::TopLevel) => {
                 self.lib.folder(*src).is_some_and(|f| f.parent_id.is_some())
             }
-            (Some(Drag::Folder(_)), DropTarget::Trash) => true,
+            (Some(Drag::Folder(_)), DropTarget::Trash | DropTarget::Protected) => true,
             _ => false,
         }
     }
@@ -1275,6 +1344,8 @@ impl BookmarkApp {
             (Drag::Folder(src), DropTarget::Folder(dst)) => Action::MoveFolder(src, Some(dst)),
             (Drag::Folder(src), DropTarget::TopLevel) => Action::MoveFolder(src, None),
             (Drag::Folder(src), DropTarget::Trash) => Action::AskDeleteFolder(src),
+            (Drag::Bookmarks(ids), DropTarget::Protected) => Action::Protect(What::Items(ids)),
+            (Drag::Folder(src), DropTarget::Protected) => Action::Protect(What::Folder(src)),
             _ => return,
         };
         actions.push(action);
@@ -1330,6 +1401,7 @@ impl BookmarkApp {
                 if folder.parent_id.is_some() && ui.button("Move to top level").clicked() {
                     actions.push(Action::MoveFolder(folder.id, None));
                 }
+                ui.menu_button("Move to", |ui| self.protect_menu(ui, What::Folder(folder.id), actions));
                 ui.separator();
                 if ui.button("Delete folder…").clicked() {
                     actions.push(Action::AskDeleteFolder(folder.id));
@@ -1350,12 +1422,12 @@ impl BookmarkApp {
         ui.horizontal(|ui| {
             let button_w = 150.0;
             let w = (ui.available_width() - button_w - 12.0).max(200.0);
-            let search = widgets::text_field(
-                ui,
-                &mut self.search,
-                "🔍  Search bookmarks, notes, tags and offline copies   (Ctrl+F)",
-                w,
-            );
+            let hint = if self.inside.is_some() {
+                "🔍  Search in this folder   (Ctrl+F)"
+            } else {
+                "🔍  Search bookmarks, notes, tags and offline copies   (Ctrl+F)"
+            };
+            let search = widgets::text_field(ui, &mut self.search, hint, w);
             if self.focus_search {
                 search.request_focus();
                 self.focus_search = false;
@@ -1718,6 +1790,10 @@ impl BookmarkApp {
                         "No link problems",
                         "Use \u{201C}Check links\u{201D} in any folder or list to look for broken or moved links.",
                     ),
+                    View::All if self.inside.is_some() => (
+                        "Nothing in here yet",
+                        "Add something here, or go back, right-click a bookmark, note or folder and use \u{201C}Move to\u{201D}.",
+                    ),
                     _ => ("No bookmarks here yet", "Add one with the button above, or press Ctrl+N."),
                 }
             };
@@ -1743,7 +1819,7 @@ impl BookmarkApp {
                 if widgets::ghost_button(ui, "+  Add bookmark").clicked() {
                     actions.push(Action::AddBookmark);
                 }
-                if self.lib.bookmarks.is_empty() {
+                if self.lib.bookmarks.is_empty() && self.inside.is_none() {
                     ui.add_space(6.0);
                     if widgets::ghost_button(ui, "Import from a browser…").clicked() {
                         actions.push(Action::OpenImport);
@@ -2147,6 +2223,8 @@ impl BookmarkApp {
                 actions.push(Action::Move(ids.to_vec(), Some(f.id)));
             }
         }
+        ui.separator();
+        self.protect_menu(ui, What::Items(ids.to_vec()), actions);
     }
 
     fn multi_menu(&self, ui: &mut Ui, ids: &[Id], actions: &mut Vec<Action>) {
@@ -2193,7 +2271,7 @@ impl BookmarkApp {
         if ui.button(format!("Put {n} in a new folder…")).clicked() {
             actions.push(Action::AskMerge { target: ids[0], dragged: ids[1..].to_vec() });
         }
-        if l > 0 && ui.button(format!("Save {l} offline copies")).clicked() {
+        if l > 0 && self.inside.is_none() && ui.button(format!("Save {l} offline copies")).clicked() {
             actions.push(Action::SaveOffline(links.clone()));
         }
         ui.separator();
@@ -2298,13 +2376,16 @@ impl BookmarkApp {
         {
             actions.push(Action::RefreshPicture(b.id));
         }
-        ui.separator();
-        if ui.button(if copy { "Update offline copy" } else { "Save offline copy" }).clicked() {
-            actions.push(Action::SaveOffline(vec![b.id]));
-        }
-        // On the reading list it would only be saved again.
-        if copy && b.read_state != ReadState::Unread && ui.button("Delete offline copy").clicked() {
-            actions.push(Action::DeleteOffline(b.id));
+        // Those are ordinary files, so not for what is in the protected folder.
+        if self.inside.is_none() {
+            ui.separator();
+            if ui.button(if copy { "Update offline copy" } else { "Save offline copy" }).clicked() {
+                actions.push(Action::SaveOffline(vec![b.id]));
+            }
+            // On the reading list it would only be saved again.
+            if copy && b.read_state != ReadState::Unread && ui.button("Delete offline copy").clicked() {
+                actions.push(Action::DeleteOffline(b.id));
+            }
         }
         ui.separator();
         if self.can_check() && ui.button("Check link").clicked() {
@@ -2879,6 +2960,12 @@ impl BookmarkApp {
                 self.dialog = Some(Dialog::Backups(Box::new(backup_ui::BackupsState::open(self))));
             }
             Action::OpenSettings => self.dialog = Some(Dialog::Settings),
+            Action::OpenProtected => self.open_protected(),
+            Action::LockProtected => self.lock_now(),
+            Action::LeaveProtected => self.leave(),
+            Action::ProtectedSettings => self.open_protected_settings(),
+            Action::Protect(what) => self.protect(what),
+            Action::Unprotect(what) => self.unprotect(what),
             Action::OpenImport => {
                 self.dialog = Some(Dialog::Import(Box::new(ImportState::open())));
             }
@@ -2915,6 +3002,7 @@ impl BookmarkApp {
             Dialog::Updates => "updates",
             Dialog::Settings => "settings",
             Dialog::Rescue(_) => "rescue",
+            Dialog::Protected(_) => "protected",
         };
         let resp = egui::Modal::new(egui::Id::unique(("dialog", kind)))
             .frame(frame)
@@ -2943,6 +3031,7 @@ impl BookmarkApp {
                 Dialog::Updates => self.updates_dialog(ui),
                 Dialog::Settings => self.settings_dialog(ui),
                 Dialog::Rescue(st) => self.rescue_dialog(ui, st),
+                Dialog::Protected(form) => self.protected_dialog(ui, form),
                 Dialog::Merge { target, dragged, name, error, focus_first } => {
                     self.merge_dialog(ui, *target, dragged, name, error, focus_first)
                 }
@@ -2957,6 +3046,14 @@ impl BookmarkApp {
         {
             f.error =
                 Some("This isn\u{2019}t saved yet. Save it with Ctrl+Enter, or press Cancel to throw it away.".into());
+            leave = false;
+        }
+        // The recovery code is only shown once.
+        if leave
+            && let Dialog::Protected(f) = &mut dialog
+            && f.step == protected_ui::Step::Code
+        {
+            f.error = Some("Write the code down first, then press Done.".into());
             leave = false;
         }
         // A connected note was clicked: it opens in place of this one, unless that would lose something.
@@ -3040,46 +3137,49 @@ impl BookmarkApp {
         if cancel {
             return true;
         }
-        if save {
-            let url = db::normalize_url(&f.url);
-            if url.is_empty() {
-                f.error = Some("Please enter a web address.".into());
-                return false;
-            }
-            let title = if f.title.trim().is_empty() { db::domain_of(&url) } else { f.title.trim().to_string() };
-            let read_state = match (f.reading_list, f.original_read_state) {
-                (false, _) => ReadState::None,
-                (true, ReadState::None) => ReadState::Unread,
-                (true, s) => s,
-            };
-            let input = BookmarkInput {
-                folder_id: f.folder_id,
-                title,
-                url,
-                notes: f.notes.trim().to_string(),
-                read_state,
-                tag_ids: f.tag_ids.clone(),
-            };
-            let result = self.change(|db| {
-                let id = match f.id {
-                    Some(id) => db.update_bookmark(id, &input).map(|_| id)?,
-                    None => {
-                        let id = db.add_bookmark(&input)?;
-                        if let Some(c) = f.collection {
-                            db.add_to_collection(c, &[id])?;
-                        }
-                        id
+        save && self.save_bookmark(f)
+    }
+
+    /// Returns whether it was saved.
+    fn save_bookmark(&mut self, f: &mut BookmarkForm) -> bool {
+        let url = db::normalize_url(&f.url);
+        if url.is_empty() {
+            f.error = Some("Please enter a web address.".into());
+            return false;
+        }
+        let title = if f.title.trim().is_empty() { db::domain_of(&url) } else { f.title.trim().to_string() };
+        let read_state = match (f.reading_list, f.original_read_state) {
+            (false, _) => ReadState::None,
+            (true, ReadState::None) => ReadState::Unread,
+            (true, s) => s,
+        };
+        let input = BookmarkInput {
+            folder_id: f.folder_id,
+            title,
+            url,
+            notes: f.notes.trim().to_string(),
+            read_state,
+            tag_ids: f.tag_ids.clone(),
+        };
+        let result = self.change(|db| {
+            let id = match f.id {
+                Some(id) => db.update_bookmark(id, &input).map(|_| id)?,
+                None => {
+                    let id = db.add_bookmark(&input)?;
+                    if let Some(c) = f.collection {
+                        db.add_to_collection(c, &[id])?;
                     }
-                };
-                db.set_connections(id, &f.connect.to)?;
-                Ok(id)
-            });
-            if let Some(id) = result {
-                self.selected = vec![id];
-                self.anchor = Some(id);
-                self.notify_done(if f.id.is_some() { "Bookmark saved" } else { "Bookmark added" });
-                return true;
-            }
+                    id
+                }
+            };
+            db.set_connections(id, &f.connect.to)?;
+            Ok(id)
+        });
+        if let Some(id) = result {
+            self.selected = vec![id];
+            self.anchor = Some(id);
+            self.notify_done(if f.id.is_some() { "Bookmark saved" } else { "Bookmark added" });
+            return true;
         }
         false
     }
@@ -3449,7 +3549,11 @@ impl BookmarkApp {
         let mut chosen = None;
         let mut cancel = false;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if widgets::danger_button(ui, confirm).clicked() {
+            let button = match target {
+                DeleteTarget::Moving => widgets::primary_button(ui, confirm),
+                _ => widgets::danger_button(ui, confirm),
+            };
+            if button.clicked() {
                 chosen = Some(target);
             }
             if let Some((label, alt_target)) = &alt
@@ -3477,6 +3581,7 @@ impl BookmarkApp {
                     self.notify_done(msg);
                 }
             }
+            DeleteTarget::Moving => self.move_confirmed(),
             DeleteTarget::TrashUnsorted => {
                 if let Some(trashed) = self.change(|db| db.trash_unsorted()) {
                     let msg = format!("{} moved to Trash", count_label(trashed.bookmarks));
@@ -3607,6 +3712,9 @@ impl BookmarkApp {
             if i.modifiers.command && i.key_pressed(Key::F) {
                 self.focus_search = true;
             }
+            if i.modifiers.command && i.key_pressed(Key::L) && (self.vault.is_some() || self.inside.is_some()) {
+                actions.push(Action::LockProtected);
+            }
             if i.modifiers.command && i.key_pressed(Key::N) {
                 actions.push(if i.modifiers.shift { Action::AddNote(None) } else { Action::AddBookmark });
             }
@@ -3699,6 +3807,11 @@ fn keep_window_place(storage: &mut dyn eframe::Storage, before: Option<String>) 
 impl BookmarkApp {
     /// Draws one frame and carries out what the user asked for.
     fn draw(&mut self, ui: &mut Ui) {
+        if self.draw_protected(ui) {
+            // The rest goes on in the background.
+            self.poll(&ui.ctx().clone());
+            return;
+        }
         let ctx = ui.ctx().clone();
         let dark = match self.theme_choice {
             theme::ThemeChoice::System => ctx.system_theme() == Some(egui::Theme::Dark),
@@ -3725,15 +3838,7 @@ impl BookmarkApp {
         }
         let mut actions = Vec::new();
         self.shortcuts(&ctx, &mut actions);
-        self.poll_checker(&ctx);
-        self.poll_icons(&ctx);
-        self.poll_pictures(&ctx);
-        self.check_outside_changes();
-        self.poll_updates(&ctx);
-        self.poll_weekly_check(&ctx);
-        self.poll_offline(&ctx);
-        self.poll_page_words(&ctx);
-        self.poll_second_copy(&ctx);
+        self.poll(&ctx);
 
         egui::Panel::left("sidebar")
             .exact_size(250.0)
@@ -3762,10 +3867,42 @@ impl BookmarkApp {
             self.apply(&ctx, a);
         }
         self.dialogs(&ctx);
+        if let Some(what) = self.after_dialog.take() {
+            self.move_in(&what);
+        }
         if let Some(undo) = self.toast(&ctx) {
             self.apply(&ctx, undo);
         }
     }
+
+    /// Takes in what happened in the background and in other programs.
+    fn poll(&mut self, ctx: &egui::Context) {
+        self.poll_checker(ctx);
+        self.poll_icons(ctx);
+        self.poll_pictures(ctx);
+        self.check_outside_changes();
+        self.poll_updates(ctx);
+        self.poll_weekly_check(ctx);
+        self.poll_offline(ctx);
+        self.poll_page_words(ctx);
+        self.poll_second_copy(ctx);
+    }
+}
+
+/// A row at the bottom of the sidebar. Returns whether it was clicked.
+fn footer_row(ui: &mut Ui, icon: Icon, label: &str, tip: &str) -> bool {
+    let row = NavItem {
+        icon,
+        label,
+        count: None,
+        selected: false,
+        indent: -18.0,
+        chevron: None,
+        danger: false,
+        drop_ok: false,
+    };
+    let row = widgets::nav_item(ui, row).row;
+    if tip.is_empty() { row.clicked() } else { row.on_hover_text(tip).clicked() }
 }
 
 /// The app's icon, for the top of the sidebar.

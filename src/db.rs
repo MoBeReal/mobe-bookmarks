@@ -585,6 +585,27 @@ fn migrate(conn: &Connection) -> rusqlite::Result<bool> {
              PRAGMA user_version = 9;
              COMMIT;",
         )?;
+        version = 9;
+    }
+    if version < 10 {
+        // Version 10 (app 0.17) adds the protected folder (see `vault.rs`): one row, encrypted.
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE vault (
+                id       INTEGER PRIMARY KEY CHECK (id = 1),
+                name     TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                -- Its key, encrypted with the PIN and with the recovery code.
+                pin      TEXT NOT NULL,
+                code     TEXT NOT NULL,
+                data     BLOB NOT NULL,
+                -- Wrong PINs since the last right one, and when the latest was tried.
+                wrong    INTEGER NOT NULL DEFAULT 0,
+                wrong_at INTEGER NOT NULL DEFAULT 0
+             );
+             PRAGMA user_version = 10;
+             COMMIT;",
+        )?;
     }
     Ok(fresh)
 }
@@ -612,9 +633,28 @@ impl Db {
         let conn = Connection::open(path)?;
         // The browser helper can write at the same time as the app: wait for each other.
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        // What is deleted is overwritten, so nothing of what moved to the protected folder is left.
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA secure_delete = ON;")?;
         let fresh = migrate(&conn)?;
         Ok((Db { conn, path: path.to_path_buf(), last_batch: 0 }, fresh))
+    }
+
+    /// A database that is only in memory, for the protected folder: empty, or with what `bytes`
+    /// returned. It has no path.
+    pub(crate) fn in_memory(bytes: Option<&[u8]>) -> rusqlite::Result<Self> {
+        let mut conn = Connection::open_in_memory()?;
+        if let Some(b) = bytes {
+            conn.deserialize_read_exact(rusqlite::MAIN_DB, b, b.len(), false)?;
+        }
+        // Without this, SQLite could put parts of it in temporary files.
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;")?;
+        migrate(&conn)?;
+        Ok(Db { conn, path: PathBuf::new(), last_batch: 0 })
+    }
+
+    /// The whole database as it would be in a file.
+    pub(crate) fn bytes(&mut self) -> Result<Vec<u8>, String> {
+        self.conn.serialize(rusqlite::MAIN_DB).map(|d| d.to_vec()).map_err(|e| format!("Could not save: {e}"))
     }
 
     pub fn path(&self) -> &Path {
@@ -933,11 +973,23 @@ impl Db {
     }
 
     /// Replaces everything with the contents of a backup file, then upgrades it if it was made
-    /// by an older version of the app.
+    /// by an older version of the app. A backup from before there was a protected folder doesn't
+    /// take it away.
     pub fn restore_from(&mut self, source: &Path) -> rusqlite::Result<()> {
+        const VAULT: &str = "id, name, revision, pin, code, data, wrong, wrong_at";
+        let vault: Option<Vec<rusqlite::types::Value>> = self
+            .conn
+            .query_row(&format!("SELECT {VAULT} FROM vault"), [], |r| (0..8).map(|i| r.get(i)).collect())
+            .optional()?;
         self.conn.restore(rusqlite::MAIN_DB, source, None::<fn(rusqlite::backup::Progress)>)?;
         self.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         migrate(&self.conn)?;
+        if let Some(vault) = vault {
+            self.conn.execute(
+                &format!("INSERT OR IGNORE INTO vault ({VAULT}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
+                rusqlite::params_from_iter(vault),
+            )?;
+        }
         Ok(())
     }
 
@@ -1729,7 +1781,7 @@ fn get_or_create_folder(
 }
 
 /// The position after the last bookmark in `folder` (for appending in custom order).
-fn next_position(conn: &Connection, folder: Option<Id>) -> rusqlite::Result<i64> {
+pub(crate) fn next_position(conn: &Connection, folder: Option<Id>) -> rusqlite::Result<i64> {
     conn.query_row(
         "SELECT IFNULL(MAX(position), -1) + 1 FROM bookmarks WHERE folder_id IS ?1 AND deleted_at IS NULL",
         [folder],

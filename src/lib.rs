@@ -19,6 +19,7 @@ pub mod suggest;
 pub mod theme;
 pub mod undo;
 pub mod updates;
+pub mod vault;
 pub mod wayback;
 pub mod widgets;
 

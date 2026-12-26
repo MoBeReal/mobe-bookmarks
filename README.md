@@ -14,6 +14,28 @@ signed); choose **More info → Run anyway**.
 
 To build it yourself instead, see [Build and run](#build-and-run).
 
+## Version 0.17: a protected folder
+
+- **A folder that opens with a PIN.** Click **Protected folder** in the sidebar, below the Trash, to set it
+  up. It can hold bookmarks and notes, with folders, tags and collections of its own.
+- **What is in it shows nowhere else:** not in lists, searches, counts, the Trash, duplicates, exports or
+  the browser extension. The folder's name can be seen, but not how much is in it.
+- **Move things in** by dragging them onto it, or with right-click → *Move to*. That works for whole
+  folders too. Inside, the same menu has *Out of the protected folder*. What moves leaves its
+  collections, and loses its connections to things that stay behind; the app says so first.
+- **It locks by itself** after 5 minutes without use, when the app closes, or right away with **Ctrl+L**.
+  To change the time, the PIN or the name, right-click it and choose *Protected folder settings…*.
+- **Encrypted** (AES-256, with the PIN strengthened by Argon2id), in the data file and in backups. A PIN
+  of four digits stops people using your computer, not someone who copies the file and has the time to try
+  them all. For that, choose a longer one; letters work too.
+- **If you forget the PIN**, the recovery code you get at the start sets a new one. Without either, nobody
+  can open the folder.
+- Backups made before you moved something in still have it, without protection, until newer ones
+  replace them (daily ones after 30 days).
+- Offline copies and page pictures are ordinary files, so things in the protected folder don't have them.
+  The browser extension can't save into the folder: save as usual, then move it in.
+- Older versions of the app can open the same data, but don't show the protected folder.
+
 ## Version 0.16: cards, connections, collections to share
 
 - **Card view.** The two buttons at the top right of the list switch between rows and cards with each
@@ -367,8 +389,8 @@ can be downloaded from the run's page for 30 days. To publish a release:
 3. Tag the version and push the tag:
 
    ```
-   git tag v0.16.0
-   git push origin v0.16.0
+   git tag v0.17.0
+   git push origin v0.17.0
    ```
 
 GitHub then builds both programs and publishes a release named after the tag, with the zip
@@ -404,6 +426,7 @@ your bookmarks, copy `bookmarks.db` while the app is closed. To use a different 
 | Ctrl+A | Select all bookmarks in the list |
 | Ctrl+Z | Undo the last change |
 | Ctrl+Y, Ctrl+Shift+Z | Do an undone change again |
+| Ctrl+L | Lock the protected folder |
 | Ctrl+Enter | Save in the bookmark and note dialogs |
 
 Double-click a bookmark to open it. Right-click bookmarks, folders and tags for more options.
@@ -418,6 +441,7 @@ Double-click a bookmark to open it. Right-click bookmarks, folders and tags for 
 - `src/pagetext.rs`: the text of the offline copies, for searching
 - `src/app/searches_ui.rs`, `src/app/tags_ui.rs`: saved searches; merging and removing tags
 - `src/undo.rs`: undo and redo
+- `src/vault.rs`, `src/app/protected_ui.rs`: the protected folder: encryption and moving things; its window
 - `src/app/collections_ui.rs`, `src/app/notes_ui.rs`: collections; writing notes
 - `src/app/cards_ui.rs`, `src/pictures.rs`: the card view; fetching and keeping page pictures
 - `src/app/connections_ui.rs`: connecting notes and bookmarks

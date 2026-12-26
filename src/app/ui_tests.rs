@@ -1072,3 +1072,282 @@ fn exporting_a_collection() {
     let _ = std::fs::remove_file(&path);
     assert!(b.app.write_collection(&export_ui::ExportForm::new(c), &path.join("no/such/folder")).is_err());
 }
+
+fn type_in(b: &mut Bench, text: &str) {
+    b.frame(vec![Event::Text(text.into())]);
+}
+
+fn protected_form(b: &mut Bench) -> &mut protected_ui::ProtectedForm {
+    let Some(Dialog::Protected(f)) = &mut b.app.dialog else { panic!("no dialog") };
+    f
+}
+
+/// Sets up the protected folder through its dialog, with the PIN 2468. Returns the recovery code.
+fn set_up_protected(b: &mut Bench) -> String {
+    b.frame(vec![]);
+    b.frame(vec![]);
+    type_in(b, "2468");
+    b.press(Key::Enter);
+    assert!(protected_form(b).error.is_some(), "the PIN has to be typed twice");
+    protected_form(b).again = "2468".into();
+    b.press(Key::Enter);
+    let f = protected_form(b);
+    assert_eq!(f.step, protected_ui::Step::Code);
+    f.code.clone()
+}
+
+/// Closes the dialog with the recovery code.
+fn code_noted(b: &mut Bench) {
+    b.press(Key::Escape);
+    assert!(b.app.dialog.is_some(), "Esc doesn't close it");
+    let mut f = b.app.dialog.take();
+    let Some(Dialog::Protected(form)) = &mut f else { panic!() };
+    b.app.after_dialog = form.pending.take();
+    b.frame(vec![]);
+}
+
+#[test]
+fn protected_things_show_nowhere_else() {
+    let mut b = Bench::new("protected", 40);
+    let ctx = b.ctx.clone();
+    // Three things about "zebra": two bookmarks in a folder, one of them unread, tagged and in a
+    // collection, and a note.
+    let conn = rusqlite::Connection::open(&b.path).unwrap();
+    conn.execute_batch(
+        "UPDATE bookmarks SET title = 'Zebra ' || id, url = 'https://zebra.example/' || id WHERE id IN (3, 23)",
+    )
+    .unwrap();
+    drop(conn);
+    b.app.reload();
+    let folder = b.app.lib.bookmark(3).unwrap().folder_id.unwrap();
+    assert_eq!(b.app.lib.bookmark(23).unwrap().folder_id, Some(folder));
+    b.app.db.rename_folder(folder, "Zebra folder").unwrap();
+    let tag = b.app.db.add_tag("Zebra tag", 1).unwrap();
+    b.app.db.add_tag_to(&[3], tag).unwrap();
+    b.app.db.set_read_state(&[3], ReadState::Unread).unwrap();
+    b.app.db.add_collection("Animals", "", 0, &[3, 4]).unwrap();
+    b.app.db.add_search("Stripes", "zebra").unwrap();
+    b.app.reload();
+    b.app.apply(&ctx, Action::AddNote(Some(folder)));
+    b.frame(vec![]);
+    type_in(&mut b, "Zebra thoughts");
+    b.key(Key::Enter, Modifiers::COMMAND);
+    assert_eq!(b.app.lib.notes.len(), 1);
+    b.app.apply(&ctx, Action::Move(vec![5], Some(1)));
+
+    // Dropped on it before there is one: it is set up first.
+    b.app.apply(&ctx, Action::Protect(What::Folder(folder)));
+    let code = set_up_protected(&mut b);
+    assert_eq!(b.app.lib.bookmarks.len(), 40, "nothing has moved yet");
+    code_noted(&mut b);
+    let v = b.app.vault.as_ref().unwrap();
+    assert!(!v.showing);
+    assert_eq!((v.app.lib.bookmarks.len(), v.app.lib.notes.len(), v.app.lib.folders.len()), (2, 1, 1));
+    let toast = &b.app.toast.as_ref().unwrap().message;
+    assert_eq!(toast, "The folder \u{201C}Zebra folder\u{201D} moved to Protected folder  ·  2 bookmarks and 1 note");
+
+    // While it is unlocked, and after.
+    for _ in 0..2 {
+        assert_eq!((b.app.lib.bookmarks.len(), b.app.lib.notes.len()), (38, 0));
+        assert!(b.app.lib.trash_bookmarks.is_empty());
+        for view in
+            [View::All, View::Recent, View::ReadLater, View::Unsorted, View::Notes, View::Links, View::Duplicates]
+        {
+            b.app.apply(&ctx, Action::Show(view));
+            b.frame(vec![]);
+            assert!(b.app.visible_ids().iter().all(|id| !b.app.lib.bookmark(*id).unwrap().name().contains("Zebra")));
+        }
+        b.app.search = "zebra".into();
+        b.frame(vec![]);
+        assert!(b.app.visible_ids().is_empty());
+        let counts = b.app.search_counts.borrow().as_ref().unwrap().1.clone();
+        assert!(counts.values().all(|n| *n == 0), "saved searches don't count them");
+        assert_eq!(b.app.lib.in_collection(&b.app.lib.collections[0]).count(), 1);
+        assert!(b.app.lib.tags.is_empty(), "nor does the tag only they had show");
+        for json in [true, false] {
+            let lib = &b.app.lib;
+            let text = if json {
+                crate::export::to_json(lib, crate::export::Scope::All)
+            } else {
+                crate::export::to_html(lib, crate::export::Scope::All)
+            };
+            assert!(text.contains("Page 00001") && !text.to_lowercase().contains("zebra thoughts"));
+            assert!(!text.contains("zebra.example"));
+        }
+        // The browser extension, which has the database to itself.
+        let (mut other, _) = Db::open(&b.path).unwrap();
+        for request in [
+            serde_json::json!({"cmd": "lookup", "url": "https://zebra.example/3"}),
+            serde_json::json!({"cmd": "info", "url": "https://zebra.example/3", "title": "Zebra"}),
+            serde_json::json!({"cmd": "search", "query": "zebra"}),
+            serde_json::json!({"cmd": "tabs_info", "urls": ["https://zebra.example/3"]}),
+        ] {
+            let answer = crate::bridge::handle(&mut other, &request).to_string();
+            assert!(answer.contains("\"ok\":true") && !answer.contains("Zebra"), "{answer}");
+            assert!(!answer.contains("\"saved\":true") && !answer.contains("[true]"), "{answer}");
+        }
+        b.app.search.clear();
+        b.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(b.app.lib.bookmarks.len(), 38, "undo doesn't bring them back");
+        b.key(Key::L, Modifiers::COMMAND);
+        assert!(b.app.vault.is_none());
+    }
+
+    // Wrong PIN, right PIN.
+    b.app.apply(&ctx, Action::OpenProtected);
+    b.frame(vec![]);
+    b.frame(vec![]);
+    type_in(&mut b, "1357");
+    b.press(Key::Enter);
+    assert!(protected_form(&mut b).error.is_some() && b.app.vault.is_none());
+    b.frame(vec![]);
+    type_in(&mut b, "2468");
+    b.press(Key::Enter);
+    assert!(b.app.dialog.is_none() && b.app.vault.as_ref().unwrap().showing);
+    b.frame(vec![]);
+    let inner = &b.app.vault.as_ref().unwrap().app;
+    assert_eq!(inner.visible_ids().len(), 3, "bookmarks and notes");
+
+    // The recovery code sets another PIN.
+    b.key(Key::L, Modifiers::COMMAND);
+    b.app.apply(&ctx, Action::OpenProtected);
+    let f = protected_form(&mut b);
+    f.step = protected_ui::Step::Forgot;
+    f.code = code;
+    (f.new_pin, f.again) = ("98765".into(), "98765".into());
+    b.press(Key::Enter);
+    assert!(b.app.vault.is_some());
+    assert!(b.app.db.open_vault(crate::vault::Lock::Pin, "98765").is_ok());
+}
+
+#[test]
+fn working_in_the_protected_folder() {
+    let mut b = Bench::new("protected-use", 10);
+    let ctx = b.ctx.clone();
+    b.app.apply(&ctx, Action::OpenProtected);
+    set_up_protected(&mut b);
+    code_noted(&mut b);
+    b.app.apply(&ctx, Action::OpenProtected);
+    b.frame(vec![]);
+    let inner = |b: &mut Bench, a: Action| {
+        let ctx = b.ctx.clone();
+        b.app.vault.as_mut().unwrap().app.apply(&ctx, a);
+        b.frame(vec![]);
+        b.frame(vec![]);
+    };
+    let saved = |b: &Bench| b.app.db.open_vault(crate::vault::Lock::Pin, "2468").unwrap().1.load().unwrap();
+
+    // The usual shortcuts work on what is in it, and it is saved right away.
+    b.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+    b.frame(vec![]);
+    type_in(&mut b, "Only here");
+    b.key(Key::Enter, Modifiers::COMMAND);
+    b.frame(vec![]);
+    assert_eq!(saved(&b).notes[0].notes, "Only here");
+    assert!(b.app.lib.notes.is_empty());
+    let note = saved(&b).notes[0].id;
+    inner(&mut b, Action::TrashMany(vec![note]));
+    assert!(saved(&b).notes.is_empty());
+    b.key(Key::Z, Modifiers::COMMAND);
+    b.frame(vec![]);
+    assert_eq!(saved(&b).notes.len(), 1);
+
+    // Every dialog and view draws.
+    for a in [
+        Action::AddBookmark,
+        Action::NewFolder(None),
+        Action::NewTag,
+        Action::Collection(CollectionAction::New(vec![note])),
+    ] {
+        inner(&mut b, a);
+        assert!(b.app.vault.as_ref().unwrap().app.dialog.is_some());
+        b.app.vault.as_mut().unwrap().app.dialog = None;
+    }
+    for view in [View::Notes, View::Recent, View::Trash, View::Links, View::All] {
+        inner(&mut b, Action::Show(view));
+    }
+
+    // Deleting for good: the backup is of the main database, with the folder as it was before.
+    b.app.vault.as_mut().unwrap().app.backup_before(crate::backups::Reason::BeforeDeletingForever);
+    b.frame(vec![]);
+    let backups = crate::backups::list(&b.path);
+    let made = backups.iter().find(|x| x.reason == "Before deleting for good").unwrap();
+    assert!(made.bytes > 0);
+    assert!(!std::path::Path::new("Backups").exists());
+    let _ = std::fs::remove_file(&made.path);
+
+    // Out again.
+    inner(&mut b, Action::Unprotect(What::Items(vec![note])));
+    assert_eq!((b.app.lib.notes.len(), saved(&b).notes.len()), (1, 0));
+    assert!(b.app.vault.as_ref().unwrap().app.toast.as_ref().unwrap().message.ends_with("moved out, to Notes"));
+
+    // Back to the rest and in again without the PIN, until it has been left alone for a while.
+    inner(&mut b, Action::LeaveProtected);
+    assert!(!b.app.vault.as_ref().unwrap().showing);
+    b.app.apply(&ctx, Action::Protect(What::Items(vec![1])));
+    assert_eq!((b.app.lib.bookmarks.len(), saved(&b).bookmarks.len()), (9, 1));
+    b.app.apply(&ctx, Action::OpenProtected);
+    b.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+    b.frame(vec![]);
+    type_in(&mut b, "Half a thou");
+    b.app.vault.as_mut().unwrap().used -= 301;
+    b.frame(vec![]);
+    assert!(b.app.vault.is_none(), "it locks by itself");
+    assert_eq!(saved(&b).notes[0].notes, "Half a thou", "and keeps what was being written");
+
+    // As soon as it is left.
+    b.app.db.set_setting("vault_lock", "0").unwrap();
+    b.app.apply(&ctx, Action::OpenProtected);
+    b.frame(vec![]);
+    b.frame(vec![]);
+    type_in(&mut b, "2468");
+    b.press(Key::Enter);
+    inner(&mut b, Action::Show(View::Notes));
+    b.app.vault.as_mut().unwrap().app.apply(&ctx, Action::LeaveProtected);
+    b.frame(vec![]);
+    assert!(b.app.vault.is_none());
+
+    // Its settings, and deleting it.
+    for step in [
+        protected_ui::Step::Settings,
+        protected_ui::Step::ChangePin,
+        protected_ui::Step::NewCode,
+        protected_ui::Step::Delete,
+    ] {
+        b.app.apply(&ctx, Action::ProtectedSettings);
+        protected_form(&mut b).step = step;
+        b.frame(vec![]);
+        b.frame(vec![]);
+        b.press(Key::Escape);
+        assert!(b.app.dialog.is_none(), "{step:?}");
+    }
+}
+
+#[test]
+fn moving_says_what_is_lost() {
+    let mut b = Bench::new("protected-ask", 10);
+    let ctx = b.ctx.clone();
+    b.app.apply(&ctx, Action::OpenProtected);
+    set_up_protected(&mut b);
+    code_noted(&mut b);
+    b.app.db.add_collection("Trip", "", 0, &[1, 2]).unwrap();
+    b.app.db.connect_all(&[2, 3]).unwrap();
+    b.app.reload();
+    let asked = |b: &Bench| match &b.app.dialog {
+        Some(Dialog::Confirm { message, .. }) => message.clone(),
+        _ => String::new(),
+    };
+    b.app.apply(&ctx, Action::Protect(What::Items(vec![2])));
+    assert!(asked(&b).ends_with(
+        "On the way, this is taken out of the collection \u{201C}Trip\u{201D} and disconnected from what stays behind."
+    ));
+    b.frame(vec![]);
+    b.frame(vec![]);
+    assert_eq!(b.app.lib.bookmarks.len(), 10);
+    b.app.dialog = None;
+    b.app.move_confirmed();
+    assert_eq!(b.app.lib.bookmarks.len(), 9);
+    b.app.apply(&ctx, Action::Protect(What::Items(vec![5, 6])));
+    assert!(b.app.dialog.is_none(), "nothing to ask");
+    assert_eq!(b.app.lib.bookmarks.len(), 7);
+}

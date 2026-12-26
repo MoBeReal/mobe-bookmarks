@@ -1,6 +1,6 @@
 [package]
 name = "mobe-bookmarks"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A bookmark manager with folders, tags and a reading list, written in Rust with egui."
@@ -12,7 +12,7 @@ chrono = "0.4.46"
 dirs = "7.0.0"
 eframe = { version = "0.38.1", features = ["persistence"] }
 rfd = "0.18.0"
-rusqlite = { version = "0.44.0", features = ["bundled", "backup"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "backup", "serialize"] }
 serde_json = "1.0.157"
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip"] }
 # TLS for the link checker, with the "ring" crypto backend (builds with just a C compiler on Windows).
@@ -28,6 +28,7 @@ dom_query = "0.30"
 # Installing updates: opens the release's zip, and checks that it arrived intact.
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
 ring = "0.17"
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 
 [build-dependencies]
 winresource = "0.1.34"
