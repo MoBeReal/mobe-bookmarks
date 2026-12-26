@@ -42,7 +42,7 @@ impl Bench {
         conn.execute_batch("COMMIT;").unwrap();
         drop(conn);
         // Nothing that would use the network.
-        for key in ["icons", "auto_check", "offline"] {
+        for key in ["icons", "pictures", "auto_check", "offline"] {
             db.set_setting(key, "off").unwrap();
         }
         let ctx = egui::Context::default();
@@ -921,4 +921,154 @@ fn remove_buttons_in_a_collection() {
     click(&mut b, row(1), 24.0, 24.0);
     assert_eq!(b.app.visible_ids(), [note]);
     assert!(b.app.lib.bookmark(1).is_some());
+}
+
+#[test]
+fn cards_in_place_of_rows() {
+    let mut b = Bench::new("cards", 200);
+    let ctx = b.ctx.clone();
+    b.app.cards = true;
+    b.frame(vec![]);
+    let across = b.app.card_places.iter().filter(|r| r.top() == b.app.card_places[0].top()).count();
+    assert!(across >= 3 && b.app.card_places.len() == 200);
+    b.press(Key::ArrowDown);
+    assert_eq!(b.selected(), [0]);
+    b.press(Key::ArrowRight);
+    b.press(Key::ArrowDown);
+    assert_eq!(b.selected(), [1 + across]);
+    b.press(Key::ArrowLeft);
+    b.press(Key::ArrowUp);
+    assert_eq!(b.selected(), [0]);
+    b.press(Key::End);
+    for _ in 0..20 {
+        b.frame(vec![]); // it scrolls there smoothly
+    }
+    // The last card was scrolled to, and only those in view are drawn.
+    let ids = b.app.visible_ids();
+    let card = |b: &Bench, id: Id| b.ctx.read_response(egui::Id::unique(("bookmark", id))).map(|r| r.rect);
+    let last = card(&b, ids[199]).unwrap();
+    assert!(last.bottom() <= 720.0 && last.top() > 0.0, "{last:?}");
+    assert!(card(&b, ids[0]).is_none());
+    // By day, by copies, and found in searches.
+    for view in [View::Recent, View::Duplicates, View::Trash, View::Folder(3)] {
+        b.app.apply(&ctx, Action::Show(view));
+        b.frame(vec![]);
+        assert_eq!(b.app.card_places.len(), b.app.visible_ids().len());
+    }
+    // In rows, left and right do nothing.
+    b.app.cards = false;
+    b.frame(vec![]);
+    b.press(Key::Home);
+    b.press(Key::ArrowRight);
+    assert_eq!(b.selected(), [0]);
+}
+
+/// A card dragged past another one lands beside it.
+#[test]
+fn dragging_cards_in_a_collection() {
+    let mut b = Bench::new("card-drag", 10);
+    let ctx = b.ctx.clone();
+    let c = b.app.db.add_collection("Mine", "", 0, &[1, 2, 3]).unwrap();
+    let mut items = b.app.db.load().unwrap().collections[0].items.clone();
+    items[1].text = "Long comment ".repeat(40);
+    items.insert(0, db::CollectionItem { bookmark: None, text: "Start".into() });
+    b.app.db.set_collection_items(c, &items).unwrap();
+    b.app.cards = true;
+    b.app.reload();
+    b.app.apply(&ctx, Action::Show(View::Collection(c)));
+    b.frame(vec![]);
+    b.frame(vec![]);
+    let at = |b: &Bench, id: Id| b.ctx.read_response(egui::Id::unique(("bookmark", id))).unwrap().rect;
+    assert_eq!(at(&b, 1).height(), at(&b, 2).height());
+    let (from, to) = (at(&b, 1).center(), at(&b, 3).right_center() - Vec2::new(30.0, 0.0));
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    b.frame(vec![Event::PointerMoved(from)]);
+    b.frame(vec![button(from, true)]);
+    b.frame(vec![Event::PointerMoved(from + Vec2::new(20.0, 0.0))]);
+    b.frame(vec![Event::PointerMoved(to)]);
+    b.frame(vec![]);
+    b.frame(vec![button(to, false)]);
+    assert_eq!(b.app.visible_ids(), [2, 3, 1]);
+}
+
+#[test]
+fn connecting_notes_and_bookmarks() {
+    let mut b = Bench::new("connections", 20);
+    let ctx = b.ctx.clone();
+    b.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+    b.frame(vec![]);
+    b.frame(vec![Event::Text("Compare the lighthouses".into())]);
+    b.key(Key::Enter, Modifiers::COMMAND);
+    let note = b.app.lib.notes[0].id;
+    let connected = |b: &Bench, id: Id| b.app.lib.bookmark(id).unwrap().connected.clone();
+
+    // From the bookmark's side, with the keyboard only.
+    b.app.apply(&ctx, Action::Connect(4));
+    b.frame(vec![]);
+    b.frame(vec![]);
+    b.frame(vec![Event::Text("lighth".into())]);
+    b.press(Key::Enter);
+    let form = |b: &Bench| {
+        let Some(Dialog::Bookmark(f)) = &b.app.dialog else { panic!("no dialog") };
+        (f.id, f.connect.to.clone(), f.error.is_some())
+    };
+    assert_eq!(form(&b), (Some(4), vec![note], false));
+    assert!(connected(&b, 4).is_empty(), "not before it is saved");
+    // Opening the note now would lose that.
+    let open = |b: &mut Bench| {
+        let Some(Dialog::Bookmark(f)) = &mut b.app.dialog else { panic!() };
+        f.connect.open = Some(note);
+        b.frame(vec![]);
+    };
+    open(&mut b);
+    assert_eq!(form(&b), (Some(4), vec![note], true));
+    b.key(Key::Enter, Modifiers::COMMAND);
+    assert!(b.app.dialog.is_none());
+    assert_eq!((connected(&b, 4), connected(&b, note)), (vec![note], vec![4]), "it goes both ways");
+    b.app.apply(&ctx, Action::EditBookmark(4));
+    b.frame(vec![]);
+    open(&mut b);
+    assert_eq!(form(&b), (Some(note), vec![4], false));
+    b.app.dialog = None;
+    b.frame(vec![]);
+    b.frame(vec![]);
+
+    // Several at once, and undone.
+    b.app.apply(&ctx, Action::ConnectAll(vec![4, note, 7]));
+    assert_eq!((connected(&b, 7), connected(&b, note)), (vec![4, note], vec![4, 7]));
+    b.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!((connected(&b, 7), connected(&b, note)), (vec![], vec![4]));
+    b.key(Key::Y, Modifiers::COMMAND);
+
+    // One in the Trash isn't shown, and saving another meanwhile doesn't forget it.
+    b.app.apply(&ctx, Action::TrashMany(vec![7]));
+    let label = |b: &Bench| b.app.connections_label(b.app.lib.bookmark(note).unwrap());
+    assert_eq!(label(&b).unwrap(), "connected to \u{201C}Page 00003\u{201D}");
+    b.app.apply(&ctx, Action::EditBookmark(note));
+    b.frame(vec![]);
+    b.key(Key::Enter, Modifiers::COMMAND);
+    b.app.apply(&ctx, Action::RestoreBookmark(7));
+    assert_eq!(label(&b).unwrap(), "2 connections");
+}
+
+#[test]
+fn exporting_a_collection() {
+    let mut b = Bench::new("export", 5);
+    let ctx = b.ctx.clone();
+    let c = b.app.db.add_collection("Mine", "", 0, &[1, 2]).unwrap();
+    b.app.reload();
+    b.app.apply(&ctx, Action::Collection(CollectionAction::Export(c)));
+    b.frame(vec![]);
+    b.frame(vec![]);
+    assert!(b.app.dialog.is_some());
+    let path = std::env::temp_dir().join(format!("mobe-ui-export-{}.html", std::process::id()));
+    b.app.write_collection(&export_ui::ExportForm::new(c), &path).unwrap();
+    assert!(std::fs::read_to_string(&path).unwrap().contains("Page 00001"));
+    let _ = std::fs::remove_file(&path);
+    assert!(b.app.write_collection(&export_ui::ExportForm::new(c), &path.join("no/such/folder")).is_err());
 }

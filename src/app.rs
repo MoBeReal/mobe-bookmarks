@@ -17,7 +17,10 @@ use crate::widgets::{self, Icon, NavItem};
 
 mod backup_ui;
 mod browser_ui;
+mod cards_ui;
 mod collections_ui;
+mod connections_ui;
+mod export_ui;
 mod icons;
 mod import_ui;
 mod links_ui;
@@ -233,6 +236,7 @@ struct BookmarkForm {
     new_tag: String,
     /// Suggested tags, and the address and title they were worked out for.
     suggested: (String, Vec<Id>),
+    connect: Box<connections_ui::ConnectField>,
     error: Option<String>,
     focus_first: bool,
 }
@@ -280,6 +284,7 @@ enum Dialog {
     Collection(collections_ui::CollectionForm),
     /// A heading or a comment in a collection.
     Line(collections_ui::LineForm),
+    ExportCollection(export_ui::ExportForm),
     Import(Box<ImportState>),
     Backups(Box<backup_ui::BackupsState>),
     Browser(Box<browser_ui::BrowserState>),
@@ -339,6 +344,11 @@ enum Action {
     /// Write a note, in this folder.
     AddNote(Option<Id>),
     EditBookmark(Id),
+    /// Edit it, ready to look for something to connect it to.
+    Connect(Id),
+    ConnectAll(Vec<Id>),
+    /// Look for the page's picture again.
+    RefreshPicture(Id),
     Collection(CollectionAction),
     Select {
         id: Id,
@@ -454,6 +464,8 @@ struct ListData {
     tops: Vec<f32>,
     /// Headings, such as the days in "Recently added": (top, text, how many bookmarks).
     headings: Vec<(f32, String, usize)>,
+    /// Where a new part starts: the place of its first bookmark, and its heading if it has one.
+    parts: Vec<(usize, Option<usize>)>,
     /// For bookmarks found by the text of their offline copy: what it says there.
     snippets: HashMap<Id, String>,
     height: f32,
@@ -468,6 +480,9 @@ enum Step {
     PageDown,
     First,
     Last,
+    /// Among cards.
+    Left,
+    Right,
 }
 
 pub struct BookmarkApp {
@@ -486,6 +501,12 @@ pub struct BookmarkApp {
     scroll_top: bool,
     /// How many rows fit in the window.
     page_rows: usize,
+    /// Show cards with page pictures in place of rows.
+    cards: bool,
+    /// Where each card of the list is, for the arrow keys (empty when it shows rows).
+    card_places: Vec<Rect>,
+    pictures: RefCell<cards_ui::PictureCache>,
+    show_pictures: bool,
     view: View,
     search: String,
     sort: Sort,
@@ -556,6 +577,7 @@ impl BookmarkApp {
         let backup_error = crate::backups::daily(&db).err();
         let mut app = Self::with_db(&cc.egui_ctx, db);
         app.tidy_offline();
+        app.tidy_pictures();
         app.window_place = cc.storage.and_then(|s| s.get_string(WINDOW_KEY));
         // Today's backup, and any made while the folder wasn't there.
         app.second_copy.start(&app.db);
@@ -578,6 +600,9 @@ impl BookmarkApp {
         let recent = RecentPeriod::from_key(&db.setting("recent").unwrap_or_default());
         let show_icons = db.setting("icons").as_deref() != Some("off");
         let icons = icons::IconCache::new(db.favicons().unwrap_or_default());
+        let cards = db.setting("layout").as_deref() == Some("cards");
+        let show_pictures = db.setting("pictures").as_deref() != Some("off");
+        let pictures = RefCell::new(cards_ui::PictureCache::new(crate::pictures::folder(db.path())));
         let lib = db.load().unwrap_or_default();
         let expanded = lib.folders.iter().map(|f| f.id).collect();
         let updates = update_ui::Updates::new(&db);
@@ -595,6 +620,10 @@ impl BookmarkApp {
             scroll_to: None,
             scroll_top: false,
             page_rows: 10,
+            cards,
+            card_places: Vec::new(),
+            pictures,
+            show_pictures,
             view: View::All,
             search: String::new(),
             sort,
@@ -847,6 +876,7 @@ impl BookmarkApp {
                 if data.snippets.is_empty() {
                     // They come after the others, under a heading.
                     data.height += if data.ids.is_empty() { 0.0 } else { 10.0 };
+                    data.parts.push((data.ids.len(), Some(data.headings.len())));
                     data.headings.push((data.height, "In the text of offline copies".into(), in_page.len()));
                     data.height += HEADING_HEIGHT;
                 }
@@ -859,6 +889,7 @@ impl BookmarkApp {
                     if !last.is_empty() {
                         data.height += 10.0;
                     }
+                    data.parts.push((data.ids.len(), Some(data.headings.len())));
                     data.headings.push((data.height, day.clone(), 0));
                     data.height += HEADING_HEIGHT;
                     last = day;
@@ -870,6 +901,7 @@ impl BookmarkApp {
                 // A little space between each group of copies.
                 let key = db::url_key(&b.url);
                 if !last.is_empty() && key != last {
+                    data.parts.push((data.ids.len(), None));
                     data.height += 12.0;
                 }
                 last = key;
@@ -1420,6 +1452,10 @@ impl BookmarkApp {
                 ui.label(RichText::new(sub).size(13.0).color(theme::p().text_2));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.view != View::Trash || !self.search.trim().is_empty() {
+                    self.layout_switch(ui);
+                    ui.add_space(4.0);
+                }
                 if !self.search.trim().is_empty() && self.current_search().is_none() {
                     if widgets::ghost_button(ui, "Save search…")
                         .on_hover_text("Keep it in the sidebar, to run it again with a click")
@@ -1582,13 +1618,20 @@ impl BookmarkApp {
             return;
         }
         self.page_rows = ((ui.available_height() / (ROW_HEIGHT + ROW_GAP)) as usize).max(2) - 1;
-        if let Some(id) = collection
-            && self.collection_list(ui, id, actions)
-        {
-            return;
+        self.card_places.clear();
+        if let Some(id) = collection {
+            let shown =
+                if self.cards { self.collection_cards(ui, id, actions) } else { self.collection_list(ui, id, actions) };
+            if shown {
+                return;
+            }
         }
         if data.ids.is_empty() {
             self.empty_state(ui, actions);
+            return;
+        }
+        if self.cards {
+            self.card_list(ui, &data, actions);
             return;
         }
 
@@ -1609,16 +1652,10 @@ impl BookmarkApp {
                 let r = if i == 0 { row(i).with_min_y(origin.y) } else { row(i) };
                 ui.scroll_to_rect(r.expand2(Vec2::new(0.0, 4.0)), None);
             }
-            for (top, day, n) in &data.headings {
-                if top + HEADING_HEIGHT < viewport.min.y || *top > viewport.max.y {
-                    continue;
+            for (top, text, n) in &data.headings {
+                if top + HEADING_HEIGHT >= viewport.min.y && *top <= viewport.max.y {
+                    paint_heading(ui, origin + Vec2::new(12.0, top + 2.0), text, *n);
                 }
-                let day = widgets::text_galley(ui, day, theme::semibold(13.0), theme::p().text);
-                let n = widgets::text_galley(ui, &count_label(*n), FontId::proportional(12.5), theme::p().text_3);
-                let pos = origin + Vec2::new(12.0, top + 2.0);
-                let next = pos + Vec2::new(day.size().x + 10.0, (day.size().y - n.size().y) / 2.0);
-                ui.painter().galley(pos, day, theme::p().text);
-                ui.painter().galley(next, n, theme::p().text_3);
             }
             // Only the rows in view are drawn, however long the list is.
             let first = data.tops.partition_point(|t| t + ROW_HEIGHT < viewport.min.y);
@@ -1727,41 +1764,9 @@ impl BookmarkApp {
         place: Option<&InCollection>,
         actions: &mut Vec<Action>,
     ) {
-        // The id follows the bookmark, not its place in the list, so scrolling doesn't mix them up.
-        let resp = ui.interact(rect, egui::Id::unique(("bookmark", b.id)), Sense::click_and_drag());
-        let selected = self.selected.contains(&b.id);
-        let drag = egui::DragAndDrop::payload::<Drag>(ui.ctx());
-        // Dropping other bookmarks onto this one puts them all in a new folder. In custom order,
-        // dropping on the top or bottom edge places them before or after it instead.
-        let over = resp.contains_pointer()
-            && match drag.as_deref() {
-                Some(Drag::Bookmarks(ids)) => !ids.contains(&b.id),
-                Some(Drag::Heading(_)) => place.is_some(),
-                _ => false,
-            };
-        let reorder = self.sort == Sort::Custom
-            && self.search.trim().is_empty()
-            && !matches!(self.view, View::Links | View::Duplicates | View::Trash);
-        let zone = if over && place.is_some() {
-            // A collection only has places between its rows.
-            Some(ui.ctx().pointer_latest_pos().is_some_and(|p| p.y > rect.center().y))
-        } else if over && reorder {
-            let y = ui.ctx().pointer_latest_pos().map(|p| (p.y - rect.top()) / rect.height()).unwrap_or(0.5);
-            if y < 0.3 {
-                Some(false)
-            } else if y > 0.7 {
-                Some(true)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let merge_hover = over && zone.is_none();
-        // contains_pointer, not hovered: the row stops counting as "hovered" while a button
-        // inside it has the mouse, which would make the buttons disappear under the pointer.
-        let hovered = (resp.contains_pointer() && drag.is_none()) || resp.context_menu_opened();
-        let being_dragged = matches!(drag.as_deref(), Some(Drag::Bookmarks(ids)) if ids.contains(&b.id));
+        let state = self.row_state(ui, rect, b, place, false);
+        let RowState { selected, hovered, merge_hover, zone, .. } = state;
+        let resp = &state.resp;
 
         let card = place.and_then(|p| p.card.as_ref());
         // Where the first lines and the buttons go: a comment comes below them.
@@ -1824,23 +1829,7 @@ impl BookmarkApp {
         // Right side: hover actions, then badges and tags (right to left)
         let mut right = rect.right() - 10.0;
         let mut clicked = None;
-        let mut buttons = vec![(Icon::Pencil, "Edit  (F2)")];
-        if b.is_note() {
-            buttons.insert(0, (Icon::Trash, "Delete this note: moves it to the Trash"));
-            if b.source().is_some() {
-                buttons.push((Icon::External, "Open the page this is from"));
-            }
-        } else {
-            buttons.push((Icon::External, "Open in browser"));
-        }
-        if place.is_some() {
-            let tip = if b.is_note() {
-                "Take out of this collection. The note is kept, under Notes."
-            } else {
-                "Take out of this collection. The bookmark is kept."
-            };
-            buttons.insert(0, (Icon::Cross, tip));
-        }
+        let buttons = row_buttons(b, place.is_some());
         let active = hovered || (selected && self.selected.len() == 1);
         for (icon, tip) in buttons {
             // On a note's card, the ways to remove it are always in sight.
@@ -1848,7 +1837,7 @@ impl BookmarkApp {
             let center = Pos2::new(right - 14.0, mid);
             right -= 32.0;
             if (active || always)
-                && drag.is_none()
+                && !egui::DragAndDrop::has_any_payload(ui.ctx())
                 && widgets::row_button(ui, center, resp.id.with(tip), icon, tip, !active)
             {
                 clicked = Some(icon);
@@ -1863,30 +1852,12 @@ impl BookmarkApp {
         if merge_hover {
             pills.push(("Drop to make a folder with this".into(), theme::p().accent, Color32::WHITE));
         }
-        match b.read_state {
-            _ if card.is_some() => {}
-            ReadState::Unread => pills.push(("Read later".into(), theme::p().accent_bg, theme::p().accent_text)),
-            ReadState::Read => pills.push(("Read".into(), theme::p().field_bg, theme::p().text_2)),
-            ReadState::None => {}
+        if card.is_none() {
+            pills.extend(status_pills(b));
         }
-        match b.link_status {
-            LinkStatus::Broken => pills.insert(0, ("Broken".into(), theme::p().danger_bg, theme::p().danger)),
-            LinkStatus::Moved => pills.insert(0, ("Moved".into(), theme::p().warning_bg, theme::p().warning)),
-            LinkStatus::Uncertain => pills.insert(0, ("Uncertain".into(), theme::p().field_bg, theme::p().text_2)),
-            LinkStatus::Ok if b.original_url.is_some() => {
-                pills.insert(0, ("Archived copy".into(), theme::p().success_bg, theme::p().success))
-            }
-            LinkStatus::Ok => pills.insert(0, ("\u{2713} Works".into(), theme::p().success_bg, theme::p().success)),
-            LinkStatus::Unchecked => {}
-        }
-        let mut tags: Vec<_> = b.tag_ids.iter().filter_map(|t| self.lib.tag(*t)).collect();
-        if card.is_some() {
-            tags.clear(); // written below the text
-        }
-        tags.sort_by_key(|t| t.name.to_lowercase());
-        for t in tags.iter().rev() {
-            let (bg, fg) = theme::tag_colors(t.color);
-            pills.push((t.name.clone(), bg, fg));
+        // On a note's card, the tags are written below the text.
+        if card.is_none() {
+            pills.extend(self.tag_pills(b).into_iter().rev());
         }
         let mut hidden = 0;
         for (text, bg, fg) in &pills {
@@ -1909,29 +1880,9 @@ impl BookmarkApp {
 
         // Title and second line
         let text_w = right - text_left - 8.0;
-        let title_color = if being_dragged { theme::p().text_3 } else { theme::p().text };
+        let title_color = if state.being_dragged { theme::p().text_3 } else { theme::p().text };
         let title = widgets::truncated(ui, b.name(), FontId::proportional(14.5), title_color, text_w);
-        let mut second = match self.view {
-            _ if !b.is_note() => domain.clone(),
-            View::Notes if self.search.trim().is_empty() => day_label(b.added_at),
-            _ => "Note".into(),
-        };
-        if let Some(snippet) = snippet {
-            second = format!("{second}   ·   {snippet}");
-        }
-        let show_folder =
-            !matches!(self.view, View::Folder(id) if b.folder_id == Some(id)) || !self.search.trim().is_empty();
-        if show_folder && let Some(f) = b.folder_id {
-            second = format!("{second}   ·   {}", self.lib.folder_path(f));
-        }
-        if self.copy_of(b).is_some() {
-            second = format!("{second}   ·   available offline");
-        }
-        // A note without a title is called by its first line, so the text goes on from there.
-        let mut lines = b.notes.lines().map(str::trim).filter(|l| !l.is_empty());
-        if let Some(line) = lines.nth(usize::from(b.is_note() && b.title.is_empty())) {
-            second = format!("{second}   ·   {line}");
-        }
+        let second = self.second_line(b, snippet);
         let sub = widgets::truncated(ui, &second, FontId::proportional(12.5), theme::p().text_3, text_w);
         let total_h = title.size().y + 2.0 + sub.size().y;
         let top = mid - total_h / 2.0;
@@ -1947,7 +1898,112 @@ impl BookmarkApp {
             ui.painter().galley(pos, comment.clone(), theme::p().text_2);
         }
 
-        // Interactions
+        self.row_actions(ui, state, b, place, clicked, card.is_none(), actions);
+    }
+
+    /// What the mouse is doing with a bookmark's row or card. Cards are side by side: there, what is
+    /// dropped goes before or after them `sideways`.
+    fn row_state(&self, ui: &Ui, rect: Rect, b: &Bookmark, place: Option<&InCollection>, sideways: bool) -> RowState {
+        // The id follows the bookmark, not its place in the list, so scrolling doesn't mix them up.
+        let resp = ui.interact(rect, egui::Id::unique(("bookmark", b.id)), Sense::click_and_drag());
+        let selected = self.selected.contains(&b.id);
+        let drag = egui::DragAndDrop::payload::<Drag>(ui.ctx());
+        // Dropping other bookmarks onto this one puts them all in a new folder. In custom order,
+        // dropping on the top or bottom edge places them before or after it instead.
+        let over = resp.contains_pointer()
+            && match drag.as_deref() {
+                Some(Drag::Bookmarks(ids)) => !ids.contains(&b.id),
+                Some(Drag::Heading(_)) => place.is_some(),
+                _ => false,
+            };
+        let reorder = self.sort == Sort::Custom
+            && self.search.trim().is_empty()
+            && !matches!(self.view, View::Links | View::Duplicates | View::Trash);
+        let zone = if over && place.is_some() {
+            // A collection only has places between its rows.
+            Some(
+                ui.ctx()
+                    .pointer_latest_pos()
+                    .is_some_and(|p| if sideways { p.x > rect.center().x } else { p.y > rect.center().y }),
+            )
+        } else if over && reorder {
+            let along = |p: Pos2| {
+                if sideways { (p.x - rect.left()) / rect.width() } else { (p.y - rect.top()) / rect.height() }
+            };
+            let at = ui.ctx().pointer_latest_pos().map(along).unwrap_or(0.5);
+            if at < 0.3 {
+                Some(false)
+            } else if at > 0.7 {
+                Some(true)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let merge_hover = over && zone.is_none();
+        // contains_pointer, not hovered: the row stops counting as "hovered" while a button
+        // inside it has the mouse, which would make the buttons disappear under the pointer.
+        let hovered = (resp.contains_pointer() && drag.is_none()) || resp.context_menu_opened();
+        let being_dragged = matches!(drag.as_deref(), Some(Drag::Bookmarks(ids)) if ids.contains(&b.id));
+        RowState { resp, selected, hovered, being_dragged, over, zone, merge_hover }
+    }
+
+    /// Tags as (text, background, text colour), by name.
+    fn tag_pills(&self, b: &Bookmark) -> Vec<(String, Color32, Color32)> {
+        let mut tags: Vec<_> = b.tag_ids.iter().filter_map(|t| self.lib.tag(*t)).collect();
+        tags.sort_by_key(|t| t.name.to_lowercase());
+        tags.iter()
+            .map(|t| {
+                let (bg, fg) = theme::tag_colors(t.color);
+                (t.name.clone(), bg, fg)
+            })
+            .collect()
+    }
+
+    /// Below the title: the website, the folder, and more about it.
+    fn second_line(&self, b: &Bookmark, snippet: Option<&String>) -> String {
+        let mut second = match self.view {
+            _ if !b.is_note() => b.domain(),
+            View::Notes if self.search.trim().is_empty() => day_label(b.added_at),
+            _ => "Note".into(),
+        };
+        if let Some(snippet) = snippet {
+            second = format!("{second}   ·   {snippet}");
+        }
+        let show_folder =
+            !matches!(self.view, View::Folder(id) if b.folder_id == Some(id)) || !self.search.trim().is_empty();
+        if show_folder && let Some(f) = b.folder_id {
+            second = format!("{second}   ·   {}", self.lib.folder_path(f));
+        }
+        if self.copy_of(b).is_some() {
+            second = format!("{second}   ·   available offline");
+        }
+        if let Some(connected) = self.connections_label(b) {
+            second = format!("{second}   ·   {connected}");
+        }
+        // A note without a title is called by its first line, so the text goes on from there.
+        let mut lines = b.notes.lines().map(str::trim).filter(|l| !l.is_empty());
+        if let Some(line) = lines.nth(usize::from(b.is_note() && b.title.is_empty())) {
+            second = format!("{second}   ·   {line}");
+        }
+        second
+    }
+
+    /// Tooltip, clicks, dragging and the menu of a row or card. `clicked`: one of its buttons.
+    #[allow(clippy::too_many_arguments)]
+    fn row_actions(
+        &self,
+        ui: &Ui,
+        state: RowState,
+        b: &Bookmark,
+        place: Option<&InCollection>,
+        clicked: Option<Icon>,
+        with_tip: bool,
+        actions: &mut Vec<Action>,
+    ) {
+        let RowState { resp, selected, over, zone, .. } = state;
+        let drag = egui::DragAndDrop::payload::<Drag>(ui.ctx());
         let resp = if drag.is_none() && self.dialog.is_none() {
             let mut tip = if b.is_note() { collections_ui::beginning(&b.notes, 700) } else { b.url.clone() };
             if let (Some(detail), true) = (&b.check_detail, b.link_status != LinkStatus::Unchecked) {
@@ -1971,7 +2027,7 @@ impl BookmarkApp {
                     None => {}
                 }
             }
-            if card.is_some() { resp } else { resp.on_hover_text_at_pointer(tip) }
+            if with_tip { resp.on_hover_text_at_pointer(tip) } else { resp }
         } else {
             resp
         };
@@ -2048,11 +2104,21 @@ impl BookmarkApp {
         let find = |id: Option<Id>| id.and_then(|id| data.ids.iter().position(|x| *x == id));
         let current = find(self.cursor.filter(|c| self.selected.contains(c))).or(find(self.selected.last().copied()));
         let page = self.page_rows;
+        // Cards have others above and below them, but not at a fixed distance in the list.
+        let places = Some(&self.card_places).filter(|p| p.len() == data.ids.len());
+        let height = page as f32 * (ROW_HEIGHT + ROW_GAP);
         let next = match (step, current) {
             (Step::First, _) => 0,
             (Step::Last, _) => last,
-            (Step::Up | Step::PageUp, None) => last,
-            (Step::Down | Step::PageDown, None) => 0,
+            (Step::Up | Step::PageUp | Step::Left, None) => last,
+            (Step::Down | Step::PageDown | Step::Right, None) => 0,
+            (Step::Left, Some(i)) if places.is_some() => i.saturating_sub(1),
+            (Step::Right, Some(i)) if places.is_some() => (i + 1).min(last),
+            (Step::Left | Step::Right, Some(_)) => return,
+            (Step::Up, Some(i)) if places.is_some() => cards_ui::beside(&self.card_places, i, -1.0),
+            (Step::Down, Some(i)) if places.is_some() => cards_ui::beside(&self.card_places, i, 1.0),
+            (Step::PageUp, Some(i)) if places.is_some() => cards_ui::beside(&self.card_places, i, -height),
+            (Step::PageDown, Some(i)) if places.is_some() => cards_ui::beside(&self.card_places, i, height),
             (Step::Up, Some(i)) => i.saturating_sub(1),
             (Step::Down, Some(i)) => (i + 1).min(last),
             (Step::PageUp, Some(i)) => i.saturating_sub(page),
@@ -2114,6 +2180,15 @@ impl BookmarkApp {
         }
         if !self.tags_on(ids).is_empty() {
             ui.menu_button(format!("Remove a tag from {n}"), |ui| self.untag_menu(ui, ids, actions));
+        }
+        // Each gets connected to all the others, which is only useful for a few.
+        if n <= 10
+            && ui
+                .button(format!("Connect these {n} to each other"))
+                .on_hover_text("From each one you can then see and open the others")
+                .clicked()
+        {
+            actions.push(Action::ConnectAll(ids.to_vec()));
         }
         if ui.button(format!("Put {n} in a new folder…")).clicked() {
             actions.push(Action::AskMerge { target: ids[0], dragged: ids[1..].to_vec() });
@@ -2215,6 +2290,13 @@ impl BookmarkApp {
         ui.menu_button("Collections", |ui| self.collections_menu(ui, &[b.id], actions));
         if !self.tags_on(&[b.id]).is_empty() {
             ui.menu_button("Remove tag", |ui| self.untag_menu(ui, &[b.id], actions));
+        }
+        self.connections_menu(ui, b, actions);
+        if self.cards
+            && self.show_pictures
+            && ui.button("Fetch the picture again").on_hover_text("If the page has a new one").clicked()
+        {
+            actions.push(Action::RefreshPicture(b.id));
         }
         ui.separator();
         if ui.button(if copy { "Update offline copy" } else { "Save offline copy" }).clicked() {
@@ -2431,6 +2513,7 @@ impl BookmarkApp {
                     tag_ids,
                     new_tag: String::new(),
                     suggested: Default::default(),
+                    connect: Default::default(),
                     error: None,
                     focus_first: true,
                 }));
@@ -2452,9 +2535,30 @@ impl BookmarkApp {
                         tag_ids: b.tag_ids.clone(),
                         new_tag: String::new(),
                         suggested: Default::default(),
+                        connect: Box::new(connections_ui::ConnectField::of(b)),
                         error: None,
                         focus_first: true,
                     }));
+                }
+            }
+            Action::Connect(id) => {
+                self.apply(ctx, Action::EditBookmark(id));
+                if let Some(Dialog::Bookmark(f)) = &mut self.dialog {
+                    f.focus_first = false;
+                    f.connect.focus = true;
+                }
+            }
+            Action::ConnectAll(ids) => {
+                if let Some(n) = self.change(|db| db.connect_all(&ids)) {
+                    self.notify_done(match n {
+                        0 => "Already connected to each other".to_string(),
+                        _ => format!("{} connected to each other", self.label_of(&ids)),
+                    });
+                }
+            }
+            Action::RefreshPicture(id) => {
+                if let Some(b) = self.lib.bookmark(id) {
+                    self.pictures.borrow_mut().forget(&b.url);
                 }
             }
             Action::TrashMany(ids) => {
@@ -2798,6 +2902,7 @@ impl BookmarkApp {
             Dialog::Bookmark(_) => "bookmark",
             Dialog::Collection(_) => "collection",
             Dialog::Line(_) => "line",
+            Dialog::ExportCollection(_) => "export_collection",
             Dialog::Folder { .. } => "folder",
             Dialog::Tag { .. } => "tag",
             Dialog::MergeTags { .. } => "merge_tags",
@@ -2815,10 +2920,12 @@ impl BookmarkApp {
             .frame(frame)
             .backdrop_color(Color32::from_black_alpha(if theme::is_dark() { 140 } else { 70 }))
             .show(ctx, |ui| match &mut dialog {
-                Dialog::Bookmark(form) if form.note => self.note_dialog(ui, form),
-                Dialog::Bookmark(form) => self.bookmark_dialog(ui, form),
+                Dialog::Bookmark(form) => scrolling(ui, "bookmark_dialog", |ui| {
+                    if form.note { self.note_dialog(ui, form) } else { self.bookmark_dialog(ui, form) }
+                }),
                 Dialog::Collection(form) => self.collection_dialog(ui, form),
                 Dialog::Line(form) => self.line_dialog(ui, form),
+                Dialog::ExportCollection(form) => self.export_collection_dialog(ui, form),
                 Dialog::Folder { id, parent, name, error, focus_first } => {
                     self.folder_dialog(ui, *id, *parent, name, error, focus_first)
                 }
@@ -2831,14 +2938,7 @@ impl BookmarkApp {
                 Dialog::MergeTags { into, from, error } => self.merge_tags_dialog(ui, into, from, error),
                 Dialog::Search(form) => self.search_dialog(ui, form),
                 Dialog::Import(st) => self.import_dialog(ui, st),
-                // Scrolls if the window is too low for all of it.
-                Dialog::Backups(st) => {
-                    ScrollArea::vertical()
-                        .id_salt("backups_dialog")
-                        .max_height((ui.ctx().content_rect().height() - 80.0).max(200.0))
-                        .show(ui, |ui| self.backups_dialog(ui, st))
-                        .inner
-                }
+                Dialog::Backups(st) => scrolling(ui, "backups_dialog", |ui| self.backups_dialog(ui, st)),
                 Dialog::Browser(st) => self.browser_dialog(ui, st),
                 Dialog::Updates => self.updates_dialog(ui),
                 Dialog::Settings => self.settings_dialog(ui),
@@ -2859,6 +2959,18 @@ impl BookmarkApp {
                 Some("This isn\u{2019}t saved yet. Save it with Ctrl+Enter, or press Cancel to throw it away.".into());
             leave = false;
         }
+        // A connected note was clicked: it opens in place of this one, unless that would lose something.
+        if !done
+            && !leave
+            && let Dialog::Bookmark(f) = &mut dialog
+            && let Some(id) = f.connect.open.take()
+        {
+            if !self.is_changed(f) {
+                self.apply(ctx, Action::EditBookmark(id));
+                return;
+            }
+            f.error = Some("Save or cancel your changes first, then open the note.".into());
+        }
         if !done && !leave {
             self.dialog = Some(dialog);
         }
@@ -2868,7 +2980,9 @@ impl BookmarkApp {
     fn dialog_buttons(ui: &mut Ui, confirm: &str, danger: bool) -> (bool, bool) {
         ui.add_space(18.0);
         let mut out = (false, false);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        // As high as the buttons: they would be in the middle of whatever room is left otherwise.
+        let size = Vec2::new(ui.available_width(), 34.0);
+        ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
             out.1 = if danger { widgets::danger_button(ui, confirm) } else { widgets::primary_button(ui, confirm) }
                 .clicked();
             out.0 = widgets::ghost_button(ui, "Cancel").clicked();
@@ -2912,6 +3026,7 @@ impl BookmarkApp {
         );
         ui.add_space(8.0);
         widgets::checkbox(ui, &mut f.reading_list, "Add to reading list");
+        self.connect_field(ui, f);
 
         if let Some(err) = &f.error {
             ui.add_space(6.0);
@@ -2945,15 +3060,19 @@ impl BookmarkApp {
                 read_state,
                 tag_ids: f.tag_ids.clone(),
             };
-            let result = self.change(|db| match f.id {
-                Some(id) => db.update_bookmark(id, &input).map(|_| id),
-                None => {
-                    let id = db.add_bookmark(&input)?;
-                    if let Some(c) = f.collection {
-                        db.add_to_collection(c, &[id])?;
+            let result = self.change(|db| {
+                let id = match f.id {
+                    Some(id) => db.update_bookmark(id, &input).map(|_| id)?,
+                    None => {
+                        let id = db.add_bookmark(&input)?;
+                        if let Some(c) = f.collection {
+                            db.add_to_collection(c, &[id])?;
+                        }
+                        id
                     }
-                    Ok(id)
-                }
+                };
+                db.set_connections(id, &f.connect.to)?;
+                Ok(id)
             });
             if let Some(id) = result {
                 self.selected = vec![id];
@@ -3511,6 +3630,8 @@ impl BookmarkApp {
                     (Key::PageDown, Step::PageDown),
                     (Key::Home, Step::First),
                     (Key::End, Step::Last),
+                    (Key::ArrowLeft, Step::Left),
+                    (Key::ArrowRight, Step::Right),
                 ] {
                     for _ in 0..i.num_presses(key) {
                         actions.push(Action::Step(step, i.modifiers.shift));
@@ -3606,6 +3727,7 @@ impl BookmarkApp {
         self.shortcuts(&ctx, &mut actions);
         self.poll_checker(&ctx);
         self.poll_icons(&ctx);
+        self.poll_pictures(&ctx);
         self.check_outside_changes();
         self.poll_updates(&ctx);
         self.poll_weekly_check(&ctx);
@@ -3668,6 +3790,80 @@ fn focus_and_select(ui: &Ui, field: &egui::Response, text: &str) {
         state.cursor.set_char_range(Some(range));
         state.store(ui.ctx(), field.id);
     }
+}
+
+/// A dialog that scrolls if the window is too low for all of it.
+fn scrolling(ui: &mut Ui, name: &str, dialog: impl FnOnce(&mut Ui) -> bool) -> bool {
+    let height = (ui.ctx().content_rect().height() - 80.0).max(200.0);
+    // Otherwise it would stay as low as the dialog was when it was first drawn.
+    ui.set_max_height(height);
+    ScrollArea::vertical().id_salt(name).max_height(height).show(ui, dialog).inner
+}
+
+/// See `BookmarkApp::row_state`.
+struct RowState {
+    resp: egui::Response,
+    selected: bool,
+    hovered: bool,
+    being_dragged: bool,
+    /// Something that can be dropped here is above it.
+    over: bool,
+    /// Dropping it puts it before (false) or after (true).
+    zone: Option<bool>,
+    /// Dropping it makes a folder with both.
+    merge_hover: bool,
+}
+
+/// The buttons on a row or card, from right to left.
+fn row_buttons(b: &Bookmark, in_collection: bool) -> Vec<(Icon, &'static str)> {
+    let mut buttons = vec![(Icon::Pencil, "Edit  (F2)")];
+    if b.is_note() {
+        buttons.insert(0, (Icon::Trash, "Delete this note: moves it to the Trash"));
+        if b.source().is_some() {
+            buttons.push((Icon::External, "Open the page this is from"));
+        }
+    } else {
+        buttons.push((Icon::External, "Open in browser"));
+    }
+    if in_collection {
+        let tip = if b.is_note() {
+            "Take out of this collection. The note is kept, under Notes."
+        } else {
+            "Take out of this collection. The bookmark is kept."
+        };
+        buttons.insert(0, (Icon::Cross, tip));
+    }
+    buttons
+}
+
+/// Badges for the reading list and the last link check, as (text, background, text colour).
+fn status_pills(b: &Bookmark) -> Vec<(String, Color32, Color32)> {
+    let mut pills = Vec::new();
+    match b.read_state {
+        ReadState::Unread => pills.push(("Read later".into(), theme::p().accent_bg, theme::p().accent_text)),
+        ReadState::Read => pills.push(("Read".into(), theme::p().field_bg, theme::p().text_2)),
+        ReadState::None => {}
+    }
+    match b.link_status {
+        LinkStatus::Broken => pills.insert(0, ("Broken".into(), theme::p().danger_bg, theme::p().danger)),
+        LinkStatus::Moved => pills.insert(0, ("Moved".into(), theme::p().warning_bg, theme::p().warning)),
+        LinkStatus::Uncertain => pills.insert(0, ("Uncertain".into(), theme::p().field_bg, theme::p().text_2)),
+        LinkStatus::Ok if b.original_url.is_some() => {
+            pills.insert(0, ("Archived copy".into(), theme::p().success_bg, theme::p().success))
+        }
+        LinkStatus::Ok => pills.insert(0, ("\u{2713} Works".into(), theme::p().success_bg, theme::p().success)),
+        LinkStatus::Unchecked => {}
+    }
+    pills
+}
+
+/// A heading in the list, such as a day, with how many there are below it.
+fn paint_heading(ui: &Ui, pos: Pos2, text: &str, n: usize) {
+    let text = widgets::text_galley(ui, text, theme::semibold(13.0), theme::p().text);
+    let n = widgets::text_galley(ui, &count_label(n), FontId::proportional(12.5), theme::p().text_3);
+    let next = pos + Vec2::new(text.size().x + 10.0, (text.size().y - n.size().y) / 2.0);
+    ui.painter().galley(pos, text, theme::p().text);
+    ui.painter().galley(next, n, theme::p().text_3);
 }
 
 /// "1 bookmark" / "12 bookmarks".

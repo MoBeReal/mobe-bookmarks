@@ -1,7 +1,7 @@
 # MoBe Bookmarks
 
 A bookmark manager for Windows, written in Rust with [egui](https://www.egui.rs/): folders, tags,
-collections, notes, a reading list, dead-link checking, import from your browsers (including Opera's open tabs and
+collections, notes, a view with page pictures, a reading list, dead-link checking, import from your browsers (including Opera's open tabs and
 workspaces), and an extension to save pages from Opera, Chrome or Edge.
 
 ## Download
@@ -13,6 +13,24 @@ browser extension uses. Windows may warn that the app is from an unknown publish
 signed); choose **More info → Run anyway**.
 
 To build it yourself instead, see [Build and run](#build-and-run).
+
+## Version 0.16: cards, connections, collections to share
+
+- **Card view.** The two buttons at the top right of the list switch between rows and cards with each
+  page's picture. Your choice is remembered. Everything works as it does in the list: selecting, dragging,
+  right-clicking, arranging a collection. Notes show their text.
+- **Page pictures** are the ones websites offer for sharing. They're fetched the first time a card is
+  shown, then kept in the data folder (`Page pictures`); they aren't part of the backups. Pages without
+  one get a coloured card with their website's name. To fetch one again, right-click the card. To turn
+  them off, use *Page pictures on cards* in **Settings…**.
+- **Connect notes and bookmarks.** Right-click one and choose *Connections → Connect to…*, or use
+  *Connected to* when editing it, and pick what belongs with it. It shows on both, and the same menu opens
+  what a bookmark or note is connected to. To connect several at once, select them and right-click.
+- **Export a collection** as one file: a web page that opens in any browser, or Markdown for note apps
+  such as Obsidian. Use **Export…** at the top of the collection. It has the headings, notes and comments
+  in your order. Your tags and private notes on bookmarks stay out, unless you tick them.
+- Undo, the Trash, backups and JSON exports cover connections too.
+- Older versions of the app can open the same data, but don't show connections.
 
 ## Version 0.15: notes and quotes from the browser
 
@@ -349,8 +367,8 @@ can be downloaded from the run's page for 30 days. To publish a release:
 3. Tag the version and push the tag:
 
    ```
-   git tag v0.14.0
-   git push origin v0.14.0
+   git tag v0.16.0
+   git push origin v0.16.0
    ```
 
 GitHub then builds both programs and publishes a release named after the tag, with the zip
@@ -366,8 +384,8 @@ One SQLite file:
 
 **Export & backups… → Open data folder** opens it. The window's size and position are in `window.ron`,
 next to it. The searchable text of the offline copies is in `Offline copies\text.db`; it is made again if you
-delete it. To back up your bookmarks, copy that file
-while the app is closed. To use a different file, set the `MOBE_BOOKMARKS_DB` environment variable.
+delete it. `Page pictures` holds the pictures on the cards, which are fetched again if you delete them. To back up
+your bookmarks, copy `bookmarks.db` while the app is closed. To use a different file, set the `MOBE_BOOKMARKS_DB` environment variable.
 
 ## Keyboard shortcuts
 
@@ -381,6 +399,7 @@ while the app is closed. To use a different file, set the `MOBE_BOOKMARKS_DB` en
 | F2 | Edit selected bookmark |
 | Delete | Move selected bookmarks to the Trash (in a collection: take them out of it) |
 | Up, Down, Page Up, Page Down, Home, End | Move in the list (with Shift: select on the way) |
+| Left, Right | Move among the cards |
 | Down, in the search box | Go to the results |
 | Ctrl+A | Select all bookmarks in the list |
 | Ctrl+Z | Undo the last change |
@@ -400,6 +419,9 @@ Double-click a bookmark to open it. Right-click bookmarks, folders and tags for 
 - `src/app/searches_ui.rs`, `src/app/tags_ui.rs`: saved searches; merging and removing tags
 - `src/undo.rs`: undo and redo
 - `src/app/collections_ui.rs`, `src/app/notes_ui.rs`: collections; writing notes
+- `src/app/cards_ui.rs`, `src/pictures.rs`: the card view; fetching and keeping page pictures
+- `src/app/connections_ui.rs`: connecting notes and bookmarks
+- `src/app/export_ui.rs`: exporting a collection
 - `src/wayback.rs`, `src/app/rescue_ui.rs`: finding copies of dead pages in the Wayback Machine
 - `src/offline.rs`, `src/app/offline_ui.rs`: offline copies of pages
 - `src/app/settings_ui.rs`: the Settings dialog, and the bar for several selected bookmarks
@@ -414,7 +436,7 @@ Double-click a bookmark to open it. Right-click bookmarks, folders and tags for 
 - `src/importer.rs`: finds browsers and reads Chromium, Firefox and HTML bookmark formats
 - `src/sessions.rs`: reads open tabs from Chromium/Opera session files
 - `src/linkcheck.rs`: checks links in background threads
-- `src/backups.rs`, `src/export.rs`: automatic backups; HTML and JSON export
+- `src/backups.rs`, `src/export.rs`: automatic backups; HTML, JSON and Markdown export
 - `src/favicons.rs`, `src/app/icons.rs`: fetching, storing and drawing website icons
 - `src/app/links_ui.rs`, `src/app/trash_ui.rs`: the link-check progress and the Trash view
 - `src/app.rs`: the window: sidebar, list, dialogs

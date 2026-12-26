@@ -12,6 +12,7 @@ pub mod importer;
 pub mod linkcheck;
 pub mod offline;
 pub mod pagetext;
+pub mod pictures;
 pub mod search;
 pub mod sessions;
 pub mod suggest;

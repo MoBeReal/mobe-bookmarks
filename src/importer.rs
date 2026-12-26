@@ -751,28 +751,38 @@ pub fn json_searches(path: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
+/// A bookmark or note mentioned in a JSON export, as in a collection.
+fn json_item(i: &Value) -> Option<ImportedItem> {
+    let s = |key: &str| i.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+    let comment = s("comment");
+    if i.get("heading").is_some() {
+        Some(ImportedItem::Heading(s("heading")))
+    } else if i.get("url").is_some() {
+        Some(ImportedItem::Link { url: s("url"), comment })
+    } else {
+        i.get("note").map(|_| ImportedItem::Note { title: s("title"), text: s("note"), comment })
+    }
+}
+
+/// Connections stored in a JSON export.
+pub fn json_connections(path: &Path) -> Vec<[ImportedItem; 2]> {
+    let Some(v) = fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return Vec::new() };
+    let list = v.get("connections").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    list.iter().filter_map(|pair| Some([json_item(pair.get(0)?)?, json_item(pair.get(1)?)?])).collect()
+}
+
 /// Collections stored in a JSON export.
 pub fn json_collections(path: &Path) -> Vec<ImportedCollection> {
     let Some(v) = fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { return Vec::new() };
     let s = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
     let list = |v: &Value, key: &str| v.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
-    let item = |i: &Value| {
-        let comment = s(i, "comment");
-        if i.get("heading").is_some() {
-            Some(ImportedItem::Heading(s(i, "heading")))
-        } else if i.get("url").is_some() {
-            Some(ImportedItem::Link { url: s(i, "url"), comment })
-        } else {
-            i.get("note").map(|_| ImportedItem::Note { title: s(i, "title"), text: s(i, "note"), comment })
-        }
-    };
     list(&v, "collections")
         .iter()
         .map(|c| ImportedCollection {
             name: s(c, "name").trim().to_string(),
             about: s(c, "about"),
             color: crate::theme::TAG_NAMES.iter().position(|n| *n == s(c, "color")).unwrap_or(0),
-            items: list(c, "items").iter().filter_map(item).collect(),
+            items: list(c, "items").iter().filter_map(json_item).collect(),
         })
         .filter(|c| !c.name.is_empty())
         .collect()
