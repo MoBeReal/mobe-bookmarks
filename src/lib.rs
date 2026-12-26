@@ -10,6 +10,7 @@ pub mod export;
 pub mod favicons;
 pub mod importer;
 pub mod linkcheck;
+pub mod lookback;
 pub mod offline;
 pub mod pagetext;
 pub mod pictures;

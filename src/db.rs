@@ -112,6 +112,8 @@ pub struct Bookmark {
     /// Bookmarks and notes the user connected this one to (it goes both ways). Includes those that
     /// are in the Trash now.
     pub connected: Vec<Id>,
+    /// When the user last chose to keep it in Look back (unix seconds; see `lookback.rs`).
+    pub looked_at: Option<i64>,
 }
 
 impl Bookmark {
@@ -197,6 +199,8 @@ pub struct Collection {
     pub color: usize,
     /// Everything in it, in order. Includes what is in the Trash now, so it comes back in its place.
     pub items: Vec<CollectionItem>,
+    /// What isn't suggested for it: the user said no, or took it out. By id.
+    pub declined: Vec<Id>,
     /// When it was moved to the Trash (milliseconds), if it is there.
     pub deleted_at: Option<i64>,
 }
@@ -606,6 +610,22 @@ fn migrate(conn: &Connection) -> rusqlite::Result<bool> {
              PRAGMA user_version = 10;
              COMMIT;",
         )?;
+        version = 10;
+    }
+    if version < 11 {
+        // Version 11 (app 0.18) adds Look back, and suggestions for collections.
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE bookmarks ADD COLUMN looked_at INTEGER;
+             CREATE TABLE collection_declined (
+                collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+                bookmark_id   INTEGER NOT NULL REFERENCES bookmarks(id) ON DELETE CASCADE,
+                PRIMARY KEY (collection_id, bookmark_id)
+             );
+             CREATE INDEX idx_collection_declined_bookmark ON collection_declined(bookmark_id);
+             PRAGMA user_version = 11;
+             COMMIT;",
+        )?;
     }
     Ok(fresh)
 }
@@ -717,7 +737,7 @@ impl Db {
             .conn
             .prepare(
                 "SELECT id, folder_id, title, url, notes, read_state, link_status, added_at, deleted_at,
-                        last_checked, check_detail, final_url, position, original_url
+                        last_checked, check_detail, final_url, position, original_url, looked_at
                  FROM bookmarks",
             )?
             .query_map([], |r| {
@@ -739,6 +759,7 @@ impl Db {
                     position: r.get(12)?,
                     original_url: r.get(13)?,
                     connected: Vec::new(),
+                    looked_at: r.get(14)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?
@@ -782,6 +803,14 @@ impl Db {
             let (id, item) = row?;
             items.entry(id).or_default().push(item);
         }
+        let mut declined: HashMap<Id, Vec<Id>> = HashMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT collection_id, bookmark_id FROM collection_declined ORDER BY collection_id, bookmark_id",
+        )?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, Id>(1)?)))? {
+            let (id, bookmark) = row?;
+            declined.entry(id).or_default().push(bookmark);
+        }
         let mut list = self
             .conn
             .prepare("SELECT id, name, about, color, deleted_at FROM collections")?
@@ -793,6 +822,7 @@ impl Db {
                     about: r.get(2)?,
                     color: r.get::<_, i64>(3)? as usize,
                     items: items.remove(&id).unwrap_or_default(),
+                    declined: declined.remove(&id).unwrap_or_default(),
                     deleted_at: r.get(4)?,
                 })
             })?
@@ -1419,6 +1449,33 @@ impl Db {
         tx.commit()
     }
 
+    /// Takes bookmarks and notes out of a collection. They aren't suggested for it afterwards.
+    pub fn remove_from_collection(&mut self, collection: Id, ids: &[Id]) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        for id in ids {
+            tx.execute(
+                "DELETE FROM collection_items WHERE collection_id = ?1 AND bookmark_id = ?2",
+                [collection, *id],
+            )?;
+            decline(&tx, collection, *id)?;
+        }
+        tx.commit()
+    }
+
+    /// Doesn't suggest this for the collection any more.
+    pub fn decline_suggestion(&mut self, collection: Id, bookmark: Id) -> rusqlite::Result<()> {
+        decline(&self.conn, collection, bookmark)
+    }
+
+    /// Notes that the user looked at these in Look back and keeps them.
+    pub fn keep_looked_at(&mut self, ids: &[Id]) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        for id in ids {
+            tx.execute("UPDATE bookmarks SET looked_at = ?1 WHERE id = ?2", [now(), *id])?;
+        }
+        tx.commit()
+    }
+
     /// Moves a collection to the Trash. The bookmarks in it stay where they are.
     pub fn trash_collection(&mut self, id: Id) -> rusqlite::Result<()> {
         let batch = self.next_batch();
@@ -1706,6 +1763,16 @@ fn append_items(tx: &Transaction, collection: Id, ids: &[Id]) -> rusqlite::Resul
         )?;
     }
     Ok(n)
+}
+
+/// Notes that something isn't to be suggested for a collection.
+pub(crate) fn decline(conn: &Connection, collection: Id, bookmark: Id) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO collection_declined (collection_id, bookmark_id)
+         SELECT ?1, id FROM bookmarks WHERE id = ?2",
+        [collection, bookmark],
+    )
+    .map(|_| ())
 }
 
 /// Replaces what is in a collection. Bookmarks that no longer exist are left out.

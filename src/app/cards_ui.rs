@@ -416,7 +416,8 @@ impl BookmarkApp {
             ui.painter().galley(Pos2::new(inside.left(), caption_top), caption, c.warning);
         } else {
             let picture = rect.with_max_y(rect.top() + picture_height(rect.width()));
-            self.paint_picture(ui, picture, b);
+            let top = CornerRadius { nw: RADIUS, ne: RADIUS, sw: 0, se: 0 };
+            self.paint_picture(ui, picture, b, top);
             let mut y = picture.bottom() + 9.0;
             let title = wrapped(ui, &[(b.name(), theme::semibold(14.0), text_color)], inside.width(), 2);
             let (h, rows) = (title.size().y, title.rows.len());
@@ -518,8 +519,7 @@ impl BookmarkApp {
     }
 
     /// The page's picture; without one, the website's icon on its colour.
-    fn paint_picture(&self, ui: &Ui, rect: Rect, b: &Bookmark) {
-        let top = CornerRadius { nw: RADIUS, ne: RADIUS, sw: 0, se: 0 };
+    pub(super) fn paint_picture(&self, ui: &Ui, rect: Rect, b: &Bookmark, corners: CornerRadius) {
         let whole = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         let picture = if self.show_pictures { self.pictures.borrow_mut().texture(&b.url) } else { None };
         if let Some(texture) = picture {
@@ -529,11 +529,11 @@ impl BookmarkApp {
                 // Fills the space; what sticks out is cut off evenly.
                 let shown = if shape > space { Vec2::new(space / shape, 1.0) } else { Vec2::new(1.0, shape / space) };
                 let uv = Rect::from_center_size(Pos2::new(0.5, 0.5), shown);
-                let filled = RectShape::filled(rect, top, Color32::WHITE).with_texture(texture.id(), uv);
+                let filled = RectShape::filled(rect, corners, Color32::WHITE).with_texture(texture.id(), uv);
                 ui.painter().add(filled);
             } else {
                 // Logos, covers and portraits are shown whole, and never blown up.
-                ui.painter().rect_filled(rect, top, Color32::WHITE);
+                ui.painter().rect_filled(rect, corners, Color32::WHITE);
                 let scale = ((rect.width() - 16.0) / size.x).min((rect.height() - 16.0) / size.y).min(1.0);
                 let place = Rect::from_center_size(rect.center(), size * scale);
                 ui.painter().image(texture.id(), place, whole, Color32::WHITE);
@@ -542,7 +542,7 @@ impl BookmarkApp {
         }
         let domain = b.domain();
         let (bg, fg) = theme::domain_colors(&domain);
-        ui.painter().rect_filled(rect, top, bg);
+        ui.painter().rect_filled(rect, corners, bg);
         let icon = if self.show_icons { self.icons.borrow_mut().texture(ui.ctx(), &domain) } else { None };
         match icon {
             Some(texture) => {

@@ -30,6 +30,8 @@ pub(super) enum CollectionAction {
     Restore(Id),
     Add(Id, Vec<Id>),
     Remove(Id, Vec<Id>),
+    /// Don't suggest this for it again.
+    Decline(Id, Id),
     /// A new heading: at this place, or at the end.
     NewHeading(Id, Option<usize>),
     EditHeading(Id, usize),
@@ -462,10 +464,13 @@ impl BookmarkApp {
                 }
             }
             CollectionAction::Remove(id, ids) => {
-                self.set_items(id, |items| items.retain(|i| i.bookmark.is_none_or(|b| !ids.contains(&b))));
+                if self.change(|db| db.remove_from_collection(id, &ids)).is_none() {
+                    return;
+                }
                 self.selected.retain(|b| !ids.contains(b) || self.view != View::Collection(id));
                 self.notify_done(format!("{} removed from \u{201C}{}\u{201D}", self.label_of(&ids), name(self, id)));
             }
+            CollectionAction::Decline(id, b) => self.decline_suggestion(id, b),
             CollectionAction::NewHeading(id, at) => self.dialog = line(id, Line::NewHeading(at), String::new()),
             CollectionAction::EditHeading(id, i) => {
                 if let Some(item) = self.lib.collection(id).and_then(|c| c.items.get(i)) {
