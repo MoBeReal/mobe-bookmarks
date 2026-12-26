@@ -10,7 +10,7 @@ use eframe::egui::{
 
 use super::{Action, BookmarkApp, CollectionAction, short};
 use crate::db::{Bookmark, Id};
-use crate::suggest::{Suggester, Suggestion, Why};
+use crate::suggest::{MAX_FOR_COLLECTION, Suggester, Suggestion, Why};
 use crate::{theme, widgets};
 
 const ROW: f32 = 44.0;
@@ -84,8 +84,13 @@ impl BookmarkApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Suggestions").font(theme::semibold(13.5)).color(c.text));
                 let n = list.len();
-                let what = if n == 1 { "1 saved item seems".into() } else { format!("{n} saved items seem") };
-                ui.label(RichText::new(format!("{what} to belong here")).size(13.0).color(c.text_2));
+                let what = match n {
+                    1 => "1 saved item seems to belong here".to_string(),
+                    // There may be more of them.
+                    MAX_FOR_COLLECTION => format!("The {n} best matches, with more to follow"),
+                    _ => format!("{n} saved items seem to belong here"),
+                };
+                ui.label(RichText::new(what).size(13.0).color(c.text_2));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let text = RichText::new(if open { "Hide" } else { "Show" }).size(13.0).color(c.accent_text);
                     let button = ui.add(egui::Button::new(text).frame(false)).on_hover_cursor(CursorIcon::PointingHand);
