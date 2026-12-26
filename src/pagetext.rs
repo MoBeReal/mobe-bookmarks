@@ -157,7 +157,8 @@ fn update_file(path: &Path, dir: &Path, copies: &HashMap<Id, OfflineCopy>) -> ru
     let mut conn = Connection::open(path)?;
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS pages (
+        "PRAGMA secure_delete = ON;
+         CREATE TABLE IF NOT EXISTS pages (
             file TEXT PRIMARY KEY, saved_at INTEGER NOT NULL, text TEXT NOT NULL, folded TEXT NOT NULL)",
     )?;
     let known: HashSet<(String, i64)> = conn
@@ -179,6 +180,10 @@ fn update_file(path: &Path, dir: &Path, copies: &HashMap<Id, OfflineCopy>) -> ru
         )?;
     }
     tx.commit()?;
+    // Versions before 0.17 didn't overwrite the text they deleted: once, leave that out.
+    if conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 1 {
+        conn.execute_batch("VACUUM; PRAGMA user_version = 1")?;
+    }
     read(&conn, copies, true)
 }
 

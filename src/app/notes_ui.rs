@@ -111,9 +111,11 @@ impl BookmarkApp {
         if cancel {
             return true;
         }
-        if !save {
-            return false;
-        }
+        save && self.save_note(f)
+    }
+
+    /// Returns whether it was saved.
+    pub(super) fn save_note(&mut self, f: &mut BookmarkForm) -> bool {
         let (title, notes) = (f.title.trim(), f.notes.trim());
         if title.is_empty() && notes.is_empty() {
             f.error = Some("Write something first.".into());

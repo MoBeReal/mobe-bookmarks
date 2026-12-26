@@ -70,7 +70,12 @@ impl BookmarkApp {
                     self.offline.insert(id, copy);
                     self.page_words.stale = true;
                 }
-                Ok(false) => {} // deleted for good meanwhile; the file goes at the next start
+                // Deleted for good or moved to the protected folder meanwhile.
+                Ok(false) => {
+                    if let Some(file) = &copy.file {
+                        let _ = std::fs::remove_file(offline::folder(self.db.path()).join(file));
+                    }
+                }
                 Err(e) => self.notify_error(format!("Could not save: {e}")),
             }
         }

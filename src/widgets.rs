@@ -163,6 +163,11 @@ pub enum Icon {
     Cards,
     /// Takes something away without deleting it.
     Cross,
+    /// Padlocks, closed and open.
+    Locked,
+    Unlocked,
+    /// An arrow to the left.
+    Back,
     /// A square of this colour, for collections.
     Swatch(Color32),
 }
@@ -247,6 +252,24 @@ pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
             p.line_segment([pt(0.0, -7.0), pt(0.0, 2.5)], st);
             p.add(egui::Shape::line(vec![pt(-3.5, -1.0), pt(0.0, 2.5), pt(3.5, -1.0)], st));
             p.add(egui::Shape::line(vec![pt(-6.5, 1.5), pt(-6.5, 6.5), pt(6.5, 6.5), pt(6.5, 1.5)], st));
+        }
+        Icon::Locked | Icon::Unlocked => {
+            let body = Rect::from_min_max(pt(-5.5, -0.5), pt(5.5, 6.5));
+            p.rect_stroke(body, CornerRadius::same(2), st, StrokeKind::Middle);
+            // Open, the shackle is up and its right end is free.
+            let (up, right) = if matches!(icon, Icon::Unlocked) { (1.5, -2.5) } else { (0.0, -0.5) };
+            let mut shackle = vec![pt(-3.2, -0.5)];
+            shackle.extend((0..=10).map(|i| {
+                let a = std::f32::consts::PI * (1.0 + i as f32 / 10.0);
+                pt(3.2 * a.cos(), -3.3 - up + 3.2 * a.sin())
+            }));
+            shackle.push(pt(3.2, right - up));
+            p.add(egui::Shape::line(shackle, st));
+            p.circle_filled(pt(0.0, 3.0), 1.2, color);
+        }
+        Icon::Back => {
+            p.line_segment([pt(-6.0, 0.0), pt(6.0, 0.0)], st);
+            p.add(egui::Shape::line(vec![pt(-2.0, -4.0), pt(-6.0, 0.0), pt(-2.0, 4.0)], st));
         }
         Icon::Cross => {
             p.line_segment([pt(-4.5, -4.5), pt(4.5, 4.5)], st);
