@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::params;
 
-use crate::db::{Bookmark, Collection, Db, Folder, Id, Library, SavedSearch, Tag, write_items};
+use crate::db::{Bookmark, Collection, Db, Folder, Id, Library, SavedSearch, Tag, connect, write_items};
 
 /// Something before and after a change. None: it didn't exist.
 type Pair<T> = (Option<T>, Option<T>);
@@ -276,6 +276,13 @@ impl Db {
                     [old.id, *new_tag.get(t).unwrap_or(t)],
                 )?;
             }
+            // Both ends of a connection say the same, so doing this twice changes nothing.
+            for c in new.connected.iter().filter(|c| !old.connected.contains(c)) {
+                tx.execute("DELETE FROM connections WHERE a = ?1 AND b = ?2", [old.id.min(*c), old.id.max(*c)])?;
+            }
+            for c in old.connected.iter().filter(|c| !new.connected.contains(c)) {
+                connect(&tx, old.id, *c)?;
+            }
         }
 
         // ---- collections ----
@@ -459,6 +466,13 @@ mod tests {
             ("collection arranged", Box::new(move |db| db.set_collection_items(collection, turned).unwrap())),
             ("collection changed", Box::new(move |db| db.update_collection(collection, "Summer", "", 1).unwrap())),
             ("collection gone", Box::new(move |db| db.trash_collection(collection).unwrap())),
+            (
+                "connected",
+                Box::new(move |db| {
+                    db.connect_all(i).unwrap();
+                }),
+            ),
+            ("connected otherwise", Box::new(move |db| db.set_connections(i[1], &[i[3]]).unwrap())),
             (
                 "new folder",
                 Box::new(move |db| {

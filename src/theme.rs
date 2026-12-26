@@ -175,8 +175,12 @@ pub fn tag_colors(index: usize) -> (Color32, Color32) {
 
 /// Stable colour for a website's letter tile, picked from its domain.
 pub fn domain_colors(domain: &str) -> (Color32, Color32) {
+    tag_colors(domain_color_index(domain))
+}
+
+pub fn domain_color_index(domain: &str) -> usize {
     let hash = domain.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
-    tag_colors(hash as usize % 7) // skip gray
+    hash as usize % 7 // skip gray
 }
 
 pub fn semibold(size: f32) -> FontId {

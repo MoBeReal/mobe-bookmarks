@@ -65,6 +65,10 @@ impl BookmarkApp {
                 self.icons.borrow_mut().clear();
             }
         });
+        if widgets::checkbox(ui, &mut self.show_pictures, "Page pictures on cards").changed() {
+            save(self.db.set_setting("pictures", on_off(self.show_pictures)));
+        }
+        note(ui, "Fetched from each website the first time its card is shown, and kept in the data folder.");
 
         ui.add_space(8.0);
         ui.separator();

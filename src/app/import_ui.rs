@@ -30,7 +30,7 @@ pub(super) struct ImportState {
     error: Option<String>,
     /// Scroll the list to the selected row (the list gets shorter once something is selected).
     scroll_to_selected: bool,
-    /// Collections and saved searches in a JSON export that aren't here yet.
+    /// Collections, connections and saved searches in a JSON export that aren't here yet.
     extras: usize,
     /// Tag colours from a JSON export.
     tag_colors: std::collections::HashMap<String, usize>,
@@ -80,6 +80,15 @@ impl ImportState {
                     .iter()
                     .filter(|(_, q)| !app.lib.searches.iter().any(|s| s.query == *q))
                     .count()
+                + {
+                    let saved = db::Saved::new(&app.lib);
+                    let there = |a, b| app.lib.bookmark(a).is_some_and(|a| a.connected.contains(&b));
+                    let new = |[a, b]: &&[importer::ImportedItem; 2]| match (saved.find(a), saved.find(b)) {
+                        (Some(a), Some(b)) => a != b && !there(a, b),
+                        _ => false, // comes with the bookmarks that are new
+                    };
+                    importer::json_connections(path).iter().filter(new).count()
+                }
         } else {
             0
         };
@@ -326,10 +335,13 @@ impl BookmarkApp {
                 if source.kind == SourceKind::Json { importer::json_searches(&source.path) } else { Vec::new() };
             let collections =
                 if source.kind == SourceKind::Json { importer::json_collections(&source.path) } else { Vec::new() };
+            let connections =
+                if source.kind == SourceKind::Json { importer::json_connections(&source.path) } else { Vec::new() };
             let imported = self.change(|db| {
                 let report = db.import(&selected, &opts)?;
                 db.import_searches(&searches)?;
                 db.import_collections(&collections)?;
+                db.import_connections(&connections)?;
                 Ok(report)
             });
             if let Some(report) = imported {

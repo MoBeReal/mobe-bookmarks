@@ -24,6 +24,8 @@ pub(super) enum CollectionAction {
     /// Name a new one, with these bookmarks in it.
     New(Vec<Id>),
     Edit(Id),
+    /// Save it as a web page or Markdown.
+    Export(Id),
     Trash(Id),
     Restore(Id),
     Add(Id, Vec<Id>),
@@ -87,7 +89,7 @@ pub(super) fn beginning(text: &str, max: usize) -> String {
 }
 
 /// Lays out wrapped text, cut after `lines`.
-fn wrapped(ui: &Ui, parts: &[(&str, FontId, Color32)], width: f32, lines: usize) -> Arc<Galley> {
+pub(super) fn wrapped(ui: &Ui, parts: &[(&str, FontId, Color32)], width: f32, lines: usize) -> Arc<Galley> {
     let mut job = LayoutJob::default();
     for (text, font, color) in parts {
         job.append(
@@ -150,6 +152,9 @@ impl BookmarkApp {
                 if ui.button("Edit collection…").clicked() {
                     push(actions, CollectionAction::Edit(c.id));
                 }
+                if ui.button("Export…").clicked() {
+                    push(actions, CollectionAction::Export(c.id));
+                }
                 ui.separator();
                 if ui.button("Move to Trash").on_hover_text("What is in it stays in its folders").clicked() {
                     push(actions, CollectionAction::Trash(c.id));
@@ -207,19 +212,32 @@ impl BookmarkApp {
 
     /// Next to the title (laid out from right to left).
     pub(super) fn collection_buttons(&self, ui: &mut Ui, id: Id, actions: &mut Vec<Action>) {
-        if widgets::ghost_button(ui, "Edit…").on_hover_text("Name, description and colour").clicked() {
-            actions.push(Action::Collection(CollectionAction::Edit(id)));
+        let buttons = [
+            ("Edit…", "Name, description and colour", Action::Collection(CollectionAction::Edit(id))),
+            ("Export…", "Save it as a web page or Markdown", Action::Collection(CollectionAction::Export(id))),
+            ("+  Heading", "Splits the page into parts", Action::Collection(CollectionAction::NewHeading(id, None))),
+            ("+  Note", "Ctrl+Shift+N", Action::AddNote(None)),
+        ];
+        // In a narrow window, or next to a long name, they go into a menu.
+        if ui.available_width() < 350.0 {
+            ui.menu_button("Add or edit", |ui| {
+                for (label, tip, action) in buttons.into_iter().rev() {
+                    if ui.button(label).on_hover_text(tip).clicked() {
+                        actions.push(action);
+                    }
+                }
+            });
+            return;
         }
-        if widgets::ghost_button(ui, "+  Heading").clicked() {
-            actions.push(Action::Collection(CollectionAction::NewHeading(id, None)));
-        }
-        if widgets::ghost_button(ui, "+  Note").on_hover_text("Ctrl+Shift+N").clicked() {
-            actions.push(Action::AddNote(None));
+        for (label, tip, action) in buttons {
+            if widgets::ghost_button(ui, label).on_hover_text(tip).clicked() {
+                actions.push(action);
+            }
         }
     }
 
     /// Below a note's text: when it was written, its folder and its tags.
-    fn note_caption(&self, b: &Bookmark) -> String {
+    pub(super) fn note_caption(&self, b: &Bookmark) -> String {
         let mut parts = vec!["Note".to_string(), day_label(b.added_at)];
         parts.extend(b.source().map(|url| format!("From {}", crate::db::domain_of(url))));
         parts.extend(b.folder_id.map(|f| self.lib.folder_path(f)));
@@ -228,6 +246,7 @@ impl BookmarkApp {
         if !tags.is_empty() {
             parts.push(tags.join(", "));
         }
+        parts.extend(self.connections_label(b));
         parts.join("   ·   ")
     }
 
@@ -322,7 +341,14 @@ impl BookmarkApp {
         true
     }
 
-    fn heading_row(&self, ui: &mut Ui, rect: Rect, place: &InCollection, text: &str, actions: &mut Vec<Action>) {
+    pub(super) fn heading_row(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        place: &InCollection,
+        text: &str,
+        actions: &mut Vec<Action>,
+    ) {
         let p = theme::p();
         let resp = ui.interact(rect, egui::Id::unique(("heading", place.id, place.index)), Sense::click_and_drag());
         let drag = egui::DragAndDrop::payload::<Drag>(ui.ctx());
@@ -411,6 +437,9 @@ impl BookmarkApp {
                         focus_first: true,
                     }));
                 }
+            }
+            CollectionAction::Export(id) => {
+                self.dialog = Some(Dialog::ExportCollection(super::export_ui::ExportForm::new(id)));
             }
             CollectionAction::Trash(id) => {
                 let name = name(self, id);

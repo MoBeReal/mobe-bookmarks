@@ -109,6 +109,9 @@ pub struct Bookmark {
     pub final_url: Option<String>,
     /// For a bookmark switched to the Wayback Machine's copy: the address it had before.
     pub original_url: Option<String>,
+    /// Bookmarks and notes the user connected this one to (it goes both ways). Includes those that
+    /// are in the Trash now.
+    pub connected: Vec<Id>,
 }
 
 impl Bookmark {
@@ -565,6 +568,23 @@ fn migrate(conn: &Connection) -> rusqlite::Result<bool> {
              PRAGMA user_version = 8;
              COMMIT;",
         )?;
+        version = 8;
+    }
+    if version < 9 {
+        // Version 9 (app 0.16) adds connections between bookmarks and notes. Each is there once,
+        // with the lower id first.
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE connections (
+                a INTEGER NOT NULL REFERENCES bookmarks(id) ON DELETE CASCADE,
+                b INTEGER NOT NULL REFERENCES bookmarks(id) ON DELETE CASCADE,
+                PRIMARY KEY (a, b),
+                CHECK (a < b)
+             );
+             CREATE INDEX idx_connections_b ON connections(b);
+             PRAGMA user_version = 9;
+             COMMIT;",
+        )?;
     }
     Ok(fresh)
 }
@@ -640,6 +660,19 @@ impl Db {
             }
         }
 
+        let mut connected: HashMap<Id, Vec<Id>> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare("SELECT a, b FROM connections ORDER BY a, b")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, Id>(1)?)))?;
+            for row in rows {
+                let (a, b) = row?;
+                connected.entry(a).or_default().push(b);
+                connected.entry(b).or_default().push(a);
+            }
+            // Always in the same order, so that comparing two libraries finds only real changes.
+            connected.values_mut().for_each(|ids| ids.sort_unstable());
+        }
+
         let bookmarks = self
             .conn
             .prepare(
@@ -665,12 +698,14 @@ impl Db {
                     final_url: r.get(11)?,
                     position: r.get(12)?,
                     original_url: r.get(13)?,
+                    connected: Vec::new(),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
             .map(|mut b| {
                 b.tag_ids = tag_map.remove(&b.id).unwrap_or_default();
+                b.connected = connected.remove(&b.id).unwrap_or_default();
                 b
             })
             .collect::<Vec<Bookmark>>();
@@ -1110,6 +1145,9 @@ impl Db {
                         [*keep, *t],
                     )?;
                 }
+                for c in other.connected.iter().filter(|c| *c != keep) {
+                    connect(&tx, *keep, *c)?;
+                }
                 // An offline copy moves along, unless the kept bookmark has one.
                 tx.execute(
                     "DELETE FROM offline WHERE bookmark_id = ?1 AND file IS NULL
@@ -1351,20 +1389,16 @@ impl Db {
             return Ok(());
         }
         let lib = self.load()?;
-        let links: HashMap<String, Id> = lib.bookmarks.iter().rev().map(|b| (url_key(&b.url), b.id)).collect();
-        let notes: HashMap<(&str, &str), Id> =
-            lib.notes.iter().map(|n| ((n.title.as_str(), n.notes.as_str()), n.id)).collect();
+        let saved = Saved::new(&lib);
         let tx = self.conn.transaction()?;
         for c in list {
             let existing = lib.collections.iter().find(|x| x.name.to_lowercase() == c.name.to_lowercase());
             let mut items = existing.map(|x| x.items.clone()).unwrap_or_default();
             for item in &c.items {
-                let (bookmark, text) = match item {
-                    ImportedItem::Heading(text) => (None, text),
-                    ImportedItem::Link { url, comment } => (links.get(&url_key(url)).copied(), comment),
-                    ImportedItem::Note { title, text, comment } => {
-                        (notes.get(&(title.as_str(), text.as_str())).copied(), comment)
-                    }
+                let bookmark = saved.find(item);
+                let text = match item {
+                    ImportedItem::Heading(text) => text,
+                    ImportedItem::Link { comment, .. } | ImportedItem::Note { comment, .. } => comment,
                 };
                 let heading = matches!(item, ImportedItem::Heading(_));
                 let known = items.iter().any(|i| i.bookmark == bookmark && (!heading || i.text == *text));
@@ -1383,6 +1417,47 @@ impl Db {
                 }
             };
             write_items(&tx, id, &items)?;
+        }
+        tx.commit()
+    }
+
+    // ---- connections ------------------------------------------------------
+
+    /// Connects a bookmark or note to exactly these.
+    pub fn set_connections(&mut self, id: Id, to: &[Id]) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM connections WHERE a = ?1 OR b = ?1", [id])?;
+        for other in to {
+            connect(&tx, id, *other)?;
+        }
+        tx.commit()
+    }
+
+    /// Connects all of these to each other. Returns how many connections are new.
+    pub fn connect_all(&mut self, ids: &[Id]) -> rusqlite::Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut n = 0;
+        for (i, a) in ids.iter().enumerate() {
+            for b in &ids[i + 1..] {
+                n += connect(&tx, *a, *b)?;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Adds the connections of a JSON export, after its bookmarks and notes.
+    pub fn import_connections(&mut self, list: &[[crate::importer::ImportedItem; 2]]) -> rusqlite::Result<()> {
+        if list.is_empty() {
+            return Ok(());
+        }
+        let lib = self.load()?;
+        let saved = Saved::new(&lib);
+        let tx = self.conn.transaction()?;
+        for [a, b] in list {
+            if let (Some(a), Some(b)) = (saved.find(a), saved.find(b)) {
+                connect(&tx, a, b)?;
+            }
         }
         tx.commit()
     }
@@ -1531,6 +1606,39 @@ impl Db {
             })?;
         }
         Ok(())
+    }
+}
+
+/// Connects two bookmarks or notes, if both exist. Returns 1, or 0 if they were connected already.
+pub(crate) fn connect(tx: &Transaction, a: Id, b: Id) -> rusqlite::Result<usize> {
+    tx.execute(
+        "INSERT OR IGNORE INTO connections (a, b)
+         SELECT x.id, y.id FROM bookmarks x, bookmarks y WHERE x.id = ?1 AND y.id = ?2 AND x.id < y.id",
+        [a.min(b), a.max(b)],
+    )
+}
+
+/// Finds what a JSON export mentions: bookmarks by their address, notes by their title and text.
+pub struct Saved<'a> {
+    links: HashMap<String, Id>,
+    notes: HashMap<(&'a str, &'a str), Id>,
+}
+
+impl<'a> Saved<'a> {
+    pub fn new(lib: &'a Library) -> Self {
+        Saved {
+            links: lib.bookmarks.iter().rev().map(|b| (url_key(&b.url), b.id)).collect(),
+            notes: lib.notes.iter().map(|n| ((n.title.as_str(), n.notes.as_str()), n.id)).collect(),
+        }
+    }
+
+    pub fn find(&self, item: &crate::importer::ImportedItem) -> Option<Id> {
+        use crate::importer::ImportedItem;
+        match item {
+            ImportedItem::Heading(_) => None,
+            ImportedItem::Link { url, .. } => self.links.get(&url_key(url)).copied(),
+            ImportedItem::Note { title, text, .. } => self.notes.get(&(title.as_str(), text.as_str())).copied(),
+        }
     }
 }
 
@@ -1922,6 +2030,8 @@ mod tests {
         };
         db.save_offline(loose, &copy).unwrap();
 
+        db.set_connections(loose, &[single]).unwrap();
+
         // In one collection only the copy that goes, in the other both.
         let one = db.add_collection("One", "", 0, &[single, loose]).unwrap();
         let both = db.add_collection("Two", "", 0, &[filed, loose]).unwrap();
@@ -1945,6 +2055,7 @@ mod tests {
         assert_eq!(b.notes, "second\n\nfirst");
         assert_eq!((b.read_state, b.folder_id), (ReadState::Unread, Some(folder)));
         assert_eq!(db.offline_copies().unwrap()[&filed].url, b.url, "the offline copy is kept");
+        assert_eq!(b.connected, [single], "with the connections of its copies");
         assert_eq!(after.collection(one).unwrap().items[1].bookmark, Some(filed), "it takes its place");
         assert_eq!(after.collection(both).unwrap().items[0].text, "mine\ntheirs");
         assert!(after.bookmark(loose).is_none() && after.bookmark(third).is_none() && after.bookmark(single).is_some());
@@ -1955,6 +2066,7 @@ mod tests {
         assert_eq!(lib.bookmark(filed).unwrap().notes, "second ");
         assert_eq!(lib.bookmark(filed).unwrap().tag_ids, [t2]);
         assert_eq!(lib.duplicate_groups().len(), 1);
+        assert_eq!(lib.bookmark(loose).unwrap().connected, before.bookmark(loose).unwrap().connected);
         assert_eq!(lib.collections, before.collections);
     }
 

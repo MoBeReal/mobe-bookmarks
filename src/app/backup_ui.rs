@@ -334,7 +334,8 @@ impl BookmarkApp {
         }
         ui.add_space(14.0);
         let mut close = false;
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let size = egui::Vec2::new(ui.available_width(), 34.0);
+        ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
             close = widgets::ghost_button(ui, "Close").clicked();
         });
         close

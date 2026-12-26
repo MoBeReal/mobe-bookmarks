@@ -42,6 +42,7 @@ impl BookmarkApp {
             },
             new_tag: String::new(),
             suggested: Default::default(),
+            connect: Default::default(),
             error: None,
             focus_first: true,
         }));
@@ -55,7 +56,7 @@ impl BookmarkApp {
         ui.label(RichText::new(title).font(theme::semibold(19.0)).color(c.text));
         ui.add_space(8.0);
         // A long note scrolls, so the buttons stay in the window.
-        let room = ui.ctx().content_rect().height() - if f.details { 430.0 } else { 240.0 };
+        let room = ui.ctx().content_rect().height() - if f.details { 530.0 } else { 240.0 };
         ScrollArea::vertical().id_salt("note_text").max_height(room.max(120.0)).show(ui, |ui| {
             let text = ui.add(
                 egui::TextEdit::multiline(&mut f.notes)
@@ -78,6 +79,7 @@ impl BookmarkApp {
             widgets::field_label(ui, "Title");
             widgets::text_field(ui, &mut f.title, "Optional: without one, the first line is shown", 480.0);
             self.folder_and_tags(ui, f);
+            self.connect_field(ui, f);
         } else {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -92,8 +94,9 @@ impl BookmarkApp {
                     ui.label(RichText::new(place).size(12.5).color(c.text_2));
                     ui.add_space(8.0);
                 }
-                let more =
-                    egui::Button::new(RichText::new("Add a title, folder or tags").size(12.5).color(c.accent_text));
+                let more = egui::Button::new(
+                    RichText::new("Add a title, folder, tags or connections").size(12.5).color(c.accent_text),
+                );
                 if ui.add(more.frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     f.details = true;
                 }
@@ -124,15 +127,19 @@ impl BookmarkApp {
             read_state: ReadState::None,
             tag_ids: f.tag_ids.clone(),
         };
-        let saved = self.change(|db| match f.id {
-            Some(id) => db.update_bookmark(id, &input).map(|_| id),
-            None => {
-                let id = db.add_bookmark(&input)?;
-                if let Some(c) = f.collection {
-                    db.add_to_collection(c, &[id])?;
+        let saved = self.change(|db| {
+            let id = match f.id {
+                Some(id) => db.update_bookmark(id, &input).map(|_| id)?,
+                None => {
+                    let id = db.add_bookmark(&input)?;
+                    if let Some(c) = f.collection {
+                        db.add_to_collection(c, &[id])?;
+                    }
+                    id
                 }
-                Ok(id)
-            }
+            };
+            db.set_connections(id, &f.connect.to)?;
+            Ok(id)
         });
         let Some(id) = saved else { return false };
         self.selected = vec![id];
@@ -158,6 +165,7 @@ impl BookmarkApp {
         if !self.tags_on(&[b.id]).is_empty() {
             ui.menu_button("Remove tag", |ui| self.untag_menu(ui, &[b.id], actions));
         }
+        self.connections_menu(ui, b, actions);
         ui.separator();
         self.in_collection_menu(ui, b, actions);
         if ui.button(RichText::new("Move to Trash").color(theme::p().danger)).clicked() {

@@ -158,6 +158,9 @@ pub enum Icon {
     Settings,
     Search,
     Note,
+    /// The two ways to show a list.
+    Rows,
+    Cards,
     /// Takes something away without deleting it.
     Cross,
     /// A square of this colour, for collections.
@@ -301,6 +304,17 @@ pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
             p.line_segment([pt(-3.0, -7.0), pt(-3.0, -3.5)], st);
             p.line_segment([pt(3.0, -7.0), pt(3.0, -3.5)], st);
             p.circle_filled(pt(2.5, 3.0), 1.3, color);
+        }
+        Icon::Rows => {
+            for y in [-4.5, 0.0, 4.5] {
+                p.line_segment([pt(-6.0, y), pt(6.0, y)], Stroke::new(1.6, color));
+            }
+        }
+        Icon::Cards => {
+            for (x, y) in [(-3.6, -3.6), (3.6, -3.6), (-3.6, 3.6), (3.6, 3.6)] {
+                let square = Rect::from_center_size(pt(x, y), Vec2::splat(5.0));
+                p.rect_stroke(square, CornerRadius::same(1), st, StrokeKind::Middle);
+            }
         }
         Icon::Browser => {
             // A browser window with its tab bar.
