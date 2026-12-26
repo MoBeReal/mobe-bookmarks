@@ -14,6 +14,22 @@ signed); choose **More info → Run anyway**.
 
 To build it yourself instead, see [Build and run](#build-and-run).
 
+## Version 0.18: look back, and suggestions for collections
+
+- **Look back.** Each day, five bookmarks and notes you saved over a month ago come up under **Look back**
+  in the sidebar. **Keep** one (it stays where it is, and won't come up again for six months), put it in a
+  collection, or move it to the Trash. When you're done, *Show a few more* goes on.
+- What is in a collection, or still to be read on your reading list, doesn't come up: that isn't forgotten.
+- **Suggestions in collections.** At the top of a collection, the app shows saved things that seem to belong
+  there, and why: they share tags, a website or words with what is in it or with its name, or are connected
+  to something in it. **+ Add** puts one in; the **×** stops suggesting it there. *Hide* closes the list for
+  all collections until you choose *Show*. What you take out of a collection isn't suggested for it again.
+- In Look back, a button offers the collection that something seems to belong in.
+- All of this is worked out on your computer: nothing is sent anywhere, and no AI service is used.
+- What is in the protected folder comes up in neither. Inside it, its own collections have suggestions,
+  based only on what is in there.
+- Undo and backups cover this too. Older versions of the app can open the same data.
+
 ## Version 0.17: a protected folder
 
 - **A folder that opens with a PIN.** Click **Protected folder** in the sidebar, below the Trash, to set it

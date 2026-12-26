@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use rusqlite::params;
 
-use crate::db::{Bookmark, Collection, Db, Folder, Id, Library, SavedSearch, Tag, connect, write_items};
+use crate::db::{Bookmark, Collection, Db, Folder, Id, Library, SavedSearch, Tag, connect, decline, write_items};
 
 /// Something before and after a change. None: it didn't exist.
 type Pair<T> = (Option<T>, Option<T>);
@@ -244,6 +244,9 @@ impl Db {
             if old.read_state != new.read_state && now.read_state == new.read_state {
                 tx.execute("UPDATE bookmarks SET read_state = ?1 WHERE id = ?2", [old.read_state.to_i64(), old.id])?;
             }
+            if old.looked_at != new.looked_at && now.looked_at == new.looked_at {
+                tx.execute("UPDATE bookmarks SET looked_at = ?1 WHERE id = ?2", params![old.looked_at, old.id])?;
+            }
             if old.deleted_at != new.deleted_at && now.deleted_at == new.deleted_at {
                 tx.execute("UPDATE bookmarks SET deleted_at = ?1 WHERE id = ?2", params![old.deleted_at, old.id])?;
             }
@@ -316,6 +319,13 @@ impl Db {
                     }
                     if old.items != new.items && now.items == new.items {
                         write_items(&tx, old.id, &old.items)?;
+                    }
+                    for b in new.declined.iter().filter(|b| !old.declined.contains(b)) {
+                        let sql = "DELETE FROM collection_declined WHERE collection_id = ?1 AND bookmark_id = ?2";
+                        tx.execute(sql, [old.id, *b])?;
+                    }
+                    for b in old.declined.iter().filter(|b| !new.declined.contains(b)) {
+                        decline(&tx, old.id, *b)?;
                     }
                 }
                 // Only what was put together goes; what is in it stays.
@@ -464,6 +474,9 @@ mod tests {
                 }),
             ),
             ("collection arranged", Box::new(move |db| db.set_collection_items(collection, turned).unwrap())),
+            ("taken out of collection", Box::new(move |db| db.remove_from_collection(collection, &i[..1]).unwrap())),
+            ("suggestion declined", Box::new(move |db| db.decline_suggestion(collection, i[3]).unwrap())),
+            ("looked at", Box::new(move |db| db.keep_looked_at(i).unwrap())),
             ("collection changed", Box::new(move |db| db.update_collection(collection, "Summer", "", 1).unwrap())),
             ("collection gone", Box::new(move |db| db.trash_collection(collection).unwrap())),
             (

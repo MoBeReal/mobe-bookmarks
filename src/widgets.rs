@@ -95,6 +95,12 @@ pub fn ghost_button(ui: &mut Ui, text: &str) -> Response {
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// A quiet button that opens a menu.
+pub fn ghost_menu(ui: &mut Ui, text: &str, menu: impl FnOnce(&mut Ui)) {
+    let button = ghost_button(ui, text);
+    egui::Popup::menu(&button).show(menu);
+}
+
 /// Small square icon button (e.g. the "+" next to a sidebar section).
 pub fn icon_button(ui: &mut Ui, icon: &str, tooltip: &str) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
@@ -166,6 +172,8 @@ pub enum Icon {
     /// Padlocks, closed and open.
     Locked,
     Unlocked,
+    /// A clock that runs backwards.
+    History,
     /// An arrow to the left.
     Back,
     /// A square of this colour, for collections.
@@ -372,6 +380,20 @@ pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
             );
             p.line_segment([pt(-2.5, 3.0), pt(-5.0, 5.5)], st);
             p.line_segment([pt(2.5, -3.0), pt(5.0, -5.5)], st);
+        }
+        Icon::History => {
+            let arc = (0..=24).map(|i| {
+                let a = std::f32::consts::PI * (-0.85 + 1.75 * i as f32 / 24.0);
+                pt(6.5 * a.cos(), 6.5 * a.sin())
+            });
+            let arc: Vec<Pos2> = arc.collect();
+            let start = arc[0];
+            p.add(egui::Shape::line(arc, st));
+            p.add(egui::Shape::line(
+                vec![Pos2::new(start.x - 0.4, start.y - 4.0), start, Pos2::new(start.x + 3.8, start.y - 0.8)],
+                st,
+            ));
+            p.add(egui::Shape::line(vec![pt(0.0, -3.5), pt(0.0, 0.5), pt(2.8, 2.0)], st));
         }
         Icon::Restore => {
             let st = Stroke::new(1.5, color);

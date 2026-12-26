@@ -172,6 +172,7 @@ fn shortcuts_never_hang() {
         View::All,
         View::Notes,
         View::Recent,
+        View::LookBack,
         View::Folder(1),
         View::ReadLater,
         View::Duplicates,
@@ -1073,6 +1074,116 @@ fn exporting_a_collection() {
     assert!(b.app.write_collection(&export_ui::ExportForm::new(c), &path.join("no/such/folder")).is_err());
 }
 
+fn click(b: &mut Bench, pos: Pos2) {
+    b.frame(vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        let button = egui::PointerButton::Primary;
+        b.frame(vec![Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }]);
+    }
+    b.frame(vec![]);
+}
+
+#[test]
+fn looking_back() {
+    let mut b = Bench::new("look-back", 40);
+    let ctx = b.ctx.clone();
+    b.app.apply(&ctx, Action::Show(View::LookBack));
+    b.frame(vec![]);
+    assert!(b.app.visible_ids().is_empty(), "nothing is old enough");
+    // As after an import: 20 old ones.
+    let conn = rusqlite::Connection::open(&b.path).unwrap();
+    conn.execute_batch("UPDATE bookmarks SET added_at = 1000000 * id WHERE id <= 20").unwrap();
+    b.app.reload();
+    b.frame(vec![]);
+    let today = b.app.visible_ids();
+    assert_eq!(today.len(), crate::lookback::A_FEW);
+    // The same ones after a restart.
+    let again = BookmarkApp::with_db(&ctx, Db::open(&b.path).unwrap().0);
+    let before = std::mem::replace(&mut b.app, again);
+    b.app.apply(&ctx, Action::Show(View::LookBack));
+    b.frame(vec![]);
+    assert_eq!(b.app.visible_ids(), today);
+    drop(before);
+
+    // Each way to deal with one takes it off the page, and can be undone.
+    let c = b.app.db.add_collection("Mine", "", 0, &[]).unwrap();
+    b.app.reload();
+    let deals = [
+        Action::Keep(vec![today[0]]),
+        Action::Collection(CollectionAction::Add(c, vec![today[0]])),
+        Action::TrashMany(vec![today[0]]),
+        Action::SetReadState(vec![today[0]], ReadState::Unread),
+    ];
+    for deal in deals {
+        b.app.apply(&ctx, deal);
+        b.frame(vec![]);
+        assert_eq!(b.app.visible_ids(), today[1..]);
+        b.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(b.app.visible_ids(), today);
+    }
+
+    // With the mouse: "Keep" is the first button of the first card.
+    b.frame(vec![]);
+    let card = b.ctx.read_response(egui::Id::unique(("bookmark", today[0]))).unwrap().rect;
+    click(&mut b, Pos2::new(card.left() + 190.0 + 14.0 + 20.0, card.bottom() - 25.0));
+    assert_eq!(b.app.visible_ids(), today[1..]);
+    assert!(b.app.lib.bookmark(today[0]).unwrap().looked_at.is_some());
+
+    // The keyboard works as in other lists.
+    b.press(Key::ArrowDown);
+    b.press(Key::Delete);
+    assert_eq!(b.app.visible_ids(), today[2..]);
+    b.app.apply(&ctx, Action::Keep(today[2..].to_vec()));
+    b.frame(vec![]);
+    assert!(b.app.visible_ids().is_empty());
+    b.app.reload();
+    b.frame(vec![]);
+    assert!(b.app.visible_ids().is_empty(), "that was all for today");
+    b.app.apply(&ctx, Action::MoreLookBack);
+    let more = b.app.visible_ids();
+    assert!(more.len() == crate::lookback::A_FEW && more.iter().all(|id| !today.contains(id)));
+}
+
+#[test]
+fn suggestions_in_a_collection() {
+    let mut b = Bench::new("suggestions", 100);
+    let ctx = b.ctx.clone();
+    let tag = b.app.db.add_tag("boats", 0).unwrap();
+    b.app.db.add_tag_to(&[1, 2, 3, 4, 5], tag).unwrap();
+    let c = b.app.db.add_collection("Sailing", "", 0, &[1, 2]).unwrap();
+    b.app.reload();
+    b.app.apply(&ctx, Action::Show(View::Collection(c)));
+    let suggested = |b: &Bench| b.app.suggestions_for(c).iter().map(|s| s.id).collect::<Vec<_>>();
+    assert_eq!(suggested(&b), [3, 4, 5]);
+    let at = |b: &mut Bench, id: Id, from_right: f32| {
+        b.frame(vec![]);
+        b.frame(vec![]);
+        let r = b.ctx.read_response(egui::Id::unique(("suggestion", c, id))).unwrap().rect;
+        Pos2::new(r.right() - from_right, r.center().y)
+    };
+    let pos = at(&mut b, 4, 60.0);
+    click(&mut b, pos);
+    assert_eq!((b.app.visible_ids(), suggested(&b)), (vec![1, 2, 4], vec![3, 5]), "added");
+    let pos = at(&mut b, 3, 14.0);
+    click(&mut b, pos);
+    assert_eq!((b.app.visible_ids(), suggested(&b)), (vec![1, 2, 4], vec![5]), "not wanted");
+    b.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(suggested(&b), [3, 5]);
+    // What is taken out isn't offered again right away.
+    b.app.apply(&ctx, Action::Collection(CollectionAction::Remove(c, vec![4])));
+    assert_eq!((b.app.visible_ids(), suggested(&b)), (vec![1, 2], vec![3, 5]));
+    b.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(b.app.visible_ids(), [1, 2, 4]);
+    assert!(b.app.lib.collection(c).unwrap().declined.is_empty());
+
+    // Hidden, and still so the next time.
+    b.app.show_suggestions = false;
+    b.app.cards = true;
+    b.frame(vec![]);
+    b.frame(vec![]);
+    assert!(b.ctx.read_response(egui::Id::unique(("suggestion", c, 5 as Id))).is_none());
+}
+
 fn type_in(b: &mut Bench, text: &str) {
     b.frame(vec![Event::Text(text.into())]);
 }
@@ -1114,7 +1225,9 @@ fn protected_things_show_nowhere_else() {
     // collection, and a note.
     let conn = rusqlite::Connection::open(&b.path).unwrap();
     conn.execute_batch(
-        "UPDATE bookmarks SET title = 'Zebra ' || id, url = 'https://zebra.example/' || id WHERE id IN (3, 23)",
+        "UPDATE bookmarks SET title = 'Zebra ' || id, url = 'https://zebra.example/' || id WHERE id IN (3, 23);
+         UPDATE bookmarks SET title = 'zebra crossing', added_at = 1000 WHERE id = 24;
+         UPDATE bookmarks SET added_at = 1000 WHERE id = 23;",
     )
     .unwrap();
     drop(conn);
@@ -1126,7 +1239,7 @@ fn protected_things_show_nowhere_else() {
     b.app.db.add_tag_to(&[3], tag).unwrap();
     b.app.db.set_read_state(&[3], ReadState::Unread).unwrap();
     b.app.db.add_collection("Animals", "", 0, &[3, 4]).unwrap();
-    b.app.db.add_search("Stripes", "zebra").unwrap();
+    b.app.db.add_search("Stripes", "zebra -crossing").unwrap();
     b.app.reload();
     b.app.apply(&ctx, Action::AddNote(Some(folder)));
     b.frame(vec![]);
@@ -1134,6 +1247,15 @@ fn protected_things_show_nowhere_else() {
     b.key(Key::Enter, Modifiers::COMMAND);
     assert_eq!(b.app.lib.notes.len(), 1);
     b.app.apply(&ctx, Action::Move(vec![5], Some(1)));
+    // Until then, they are suggested for a collection and come up in Look back.
+    let animals = b.app.lib.collections[0].id;
+    b.app.db.update_collection(animals, "zebra", "", 0).unwrap();
+    b.app.reload();
+    let suggested = |b: &Bench| b.app.suggestions_for(animals).iter().map(|s| s.id).collect::<Vec<_>>();
+    assert!(suggested(&b).contains(&23) && suggested(&b).contains(&24));
+    b.frame(vec![]);
+    assert!(b.app.left_to_look_back_on().contains(&23));
+    b.app.apply(&ctx, Action::Move(vec![24], Some(1)));
 
     // Dropped on it before there is one: it is set up first.
     b.app.apply(&ctx, Action::Protect(What::Folder(folder)));
@@ -1150,14 +1272,26 @@ fn protected_things_show_nowhere_else() {
     for _ in 0..2 {
         assert_eq!((b.app.lib.bookmarks.len(), b.app.lib.notes.len()), (38, 0));
         assert!(b.app.lib.trash_bookmarks.is_empty());
-        for view in
-            [View::All, View::Recent, View::ReadLater, View::Unsorted, View::Notes, View::Links, View::Duplicates]
-        {
+        for view in [
+            View::All,
+            View::Recent,
+            View::LookBack,
+            View::ReadLater,
+            View::Unsorted,
+            View::Notes,
+            View::Links,
+            View::Duplicates,
+        ] {
             b.app.apply(&ctx, Action::Show(view));
             b.frame(vec![]);
-            assert!(b.app.visible_ids().iter().all(|id| !b.app.lib.bookmark(*id).unwrap().name().contains("Zebra")));
+            let name = |id: &Id| b.app.lib.bookmark(*id).unwrap().name().to_string();
+            assert!(b.app.visible_ids().iter().all(|id| *id == 24 || !name(id).contains("Zebra")));
         }
-        b.app.search = "zebra".into();
+        assert_eq!(suggested(&b), [24], "only what is still outside");
+        assert_eq!(b.app.left_to_look_back_on(), [24]);
+        let day = "another day";
+        assert_eq!(crate::lookback::pick(&b.app.lib, day, chrono::Utc::now().timestamp(), &[], 50), [24]);
+        b.app.search = "zebra -crossing".into();
         b.frame(vec![]);
         assert!(b.app.visible_ids().is_empty());
         let counts = b.app.search_counts.borrow().as_ref().unwrap().1.clone();

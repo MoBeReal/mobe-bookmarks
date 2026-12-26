@@ -25,12 +25,14 @@ mod export_ui;
 mod icons;
 mod import_ui;
 mod links_ui;
+mod lookback_ui;
 mod notes_ui;
 mod offline_ui;
 mod protected_ui;
 mod rescue_ui;
 mod searches_ui;
 mod settings_ui;
+mod suggest_ui;
 mod tags_ui;
 mod trash_ui;
 mod update_ui;
@@ -42,6 +44,8 @@ enum View {
     All,
     /// Bookmarks added lately, grouped by day.
     Recent,
+    /// A few forgotten things each day.
+    LookBack,
     ReadLater,
     Unsorted,
     Notes,
@@ -356,6 +360,9 @@ enum Action {
     /// Look for the page's picture again.
     RefreshPicture(Id),
     Collection(CollectionAction),
+    /// Look back: these stay as they are, and a few more to look at.
+    Keep(Vec<Id>),
+    MoreLookBack,
     Select {
         id: Id,
         ctrl: bool,
@@ -464,6 +471,8 @@ struct ListKey {
     /// Start of the "Recently added" period and of the reading list's (they move at midnight).
     since: i64,
     age: crate::search::Range,
+    /// Of what came up in Look back.
+    look_back: u64,
 }
 
 const ROW_HEIGHT: f32 = 56.0;
@@ -577,6 +586,10 @@ pub struct BookmarkApp {
     updates: update_ui::Updates,
     page_words: searches_ui::PageWords,
     search_counts: RefCell<searches_ui::SearchCounts>,
+    look_back: lookback_ui::LookBack,
+    /// What seems to belong in collections, and whether collections show it.
+    suggestions: RefCell<Option<suggest_ui::SuggestionCache>>,
+    show_suggestions: bool,
     /// Copies the backups to a second folder, if one was chosen.
     second_copy: crate::backups::SecondCopy,
     /// The window's place when it was last neither minimized nor closed (see `save`).
@@ -635,6 +648,7 @@ impl BookmarkApp {
         let updates = update_ui::Updates::new(&db);
         let on = |key: &str| db.setting(key).as_deref() != Some("off");
         let (auto_check, offline_on) = (on("auto_check"), on("offline"));
+        let show_suggestions = on("suggestions");
         let offline = db.offline_copies().unwrap_or_default();
         let mut app = Self {
             ctx: ctx.clone(),
@@ -695,6 +709,9 @@ impl BookmarkApp {
             updates,
             page_words: searches_ui::PageWords { stale: true, ..Default::default() },
             search_counts: RefCell::new(None),
+            look_back: Default::default(),
+            suggestions: RefCell::new(None),
+            show_suggestions,
             second_copy: Default::default(),
             window_place: None,
             db_version: 0,
@@ -894,6 +911,7 @@ impl BookmarkApp {
             problem_filter: self.problem_filter,
             since: self.recent.since(),
             age: self.age.range(),
+            look_back: self.look_back.revision,
         };
         let mut cache = self.list_cache.borrow_mut();
         if let Some((k, data)) = cache.as_ref()
@@ -977,6 +995,10 @@ impl BookmarkApp {
                     list.sort_by(|a, b| b.added_at.cmp(&a.added_at).then(b.id.cmp(&a.id)));
                     return (list, in_page);
                 }
+                View::LookBack => {
+                    let list = self.left_to_look_back_on().into_iter().filter_map(|id| self.lib.bookmark(id));
+                    return (list.collect(), in_page);
+                }
                 View::Unsorted => self.lib.bookmarks.iter().filter(|b| b.folder_id.is_none()).collect(),
                 View::ReadLater => self
                     .lib
@@ -1057,6 +1079,7 @@ impl BookmarkApp {
         match self.view {
             View::All => self.inside.as_ref().map_or("All bookmarks".into(), |i| i.name.clone()),
             View::Recent => "Recently added".into(),
+            View::LookBack => "Look back".into(),
             View::ReadLater => "Read later".into(),
             View::Unsorted => "Unsorted".into(),
             View::Notes => "Notes".into(),
@@ -1140,6 +1163,9 @@ impl BookmarkApp {
         let since = self.recent.since();
         let recent = self.lib.bookmarks.iter().filter(|b| b.added_at >= since).count();
         nav(ui, Icon::Calendar, "Recently added", recent, View::Recent, None);
+        if self.inside.is_none() {
+            nav(ui, Icon::History, "Look back", self.left_to_look_back_on().len(), View::LookBack, None);
+        }
         nav(ui, Icon::Clock, "Read later", unread, View::ReadLater, Some(DropTarget::ReadLater));
         nav(ui, Icon::Note, "Notes", self.lib.notes.len(), View::Notes, None);
         if unsorted > 0 || self.view == View::Unsorted || dragging_bookmarks {
@@ -1492,6 +1518,9 @@ impl BookmarkApp {
                         p => format!("{sub} added in the {}", p.label().to_lowercase()),
                     };
                 }
+                if self.view == View::LookBack && self.search.trim().is_empty() && count > 0 {
+                    sub = format!("{sub} from a while ago  ·  keep, put in a collection, or delete");
+                }
                 if self.view == View::Duplicates && self.search.trim().is_empty() && count > 0 {
                     sub = format!("{sub} saved more than once");
                 }
@@ -1524,7 +1553,7 @@ impl BookmarkApp {
                 ui.label(RichText::new(sub).size(13.0).color(theme::p().text_2));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.view != View::Trash || !self.search.trim().is_empty() {
+                if !matches!(self.view, View::Trash | View::LookBack) || !self.search.trim().is_empty() {
                     self.layout_switch(ui);
                     ui.add_space(4.0);
                 }
@@ -1617,7 +1646,8 @@ impl BookmarkApp {
                 }
                 let targets = if self.selected.len() > 1 { self.selected_in_order() } else { data.ids.clone() };
                 let targets = self.links_in(&targets);
-                if self.view != View::Trash && collection.is_none() && self.can_check() && !targets.is_empty() {
+                let own_buttons = matches!(self.view, View::Trash | View::LookBack);
+                if !own_buttons && collection.is_none() && self.can_check() && !targets.is_empty() {
                     ui.add_space(4.0);
                     let label = if targets.len() == 1 {
                         "Check link".to_string()
@@ -1646,7 +1676,7 @@ impl BookmarkApp {
                 }
                 if !matches!(
                     self.view,
-                    View::Duplicates | View::Trash | View::Links | View::Recent | View::Collection(_)
+                    View::Duplicates | View::Trash | View::Links | View::Recent | View::LookBack | View::Collection(_)
                 ) || !self.search.trim().is_empty()
                 {
                     egui::ComboBox::from_id_salt("sort").selected_text(self.sort.label()).width(130.0).show_ui(
@@ -1684,6 +1714,9 @@ impl BookmarkApp {
             ui.label(RichText::new(about).size(14.0).color(theme::p().text_2));
         }
         ui.add_space(12.0);
+        if let Some(id) = collection {
+            self.suggestions_panel(ui, id, actions);
+        }
 
         if self.view == View::Trash && self.search.trim().is_empty() {
             self.trash_list(ui, actions);
@@ -1697,6 +1730,10 @@ impl BookmarkApp {
             if shown {
                 return;
             }
+        }
+        if self.view == View::LookBack && self.search.trim().is_empty() {
+            self.look_back_list(ui, &data, actions);
+            return;
         }
         if data.ids.is_empty() {
             self.empty_state(ui, actions);
@@ -1886,20 +1923,11 @@ impl BookmarkApp {
             ui.painter().rect_stroke(rect, CornerRadius::same(10), line, StrokeKind::Inside);
         }
 
-        // Letter tile
-        let domain = b.domain();
+        // Its icon
         let tile = Rect::from_min_size(Pos2::new(rect.left() + 12.0, mid - 17.0), Vec2::splat(34.0));
-        if card.is_some() {
-            // The whole row is the note.
-        } else if b.is_note() {
-            widgets::paint_note_tile(ui, tile);
-        } else {
-            let (tbg, tfg) = theme::domain_colors(&domain);
-            let icon = if self.show_icons { self.icons.borrow_mut().texture(ui.ctx(), &domain) } else { None };
-            match icon {
-                Some(tex) => icons::paint_icon_tile(ui.painter(), tile, &tex),
-                None => widgets::paint_letter_tile(ui, tile, domain.chars().next().unwrap_or('?'), tbg, tfg),
-            }
+        // With a card, the whole row is the note.
+        if card.is_none() {
+            self.paint_tile(ui, tile, b);
         }
 
         // Right side: hover actions, then badges and tags (right to left)
@@ -1977,6 +2005,21 @@ impl BookmarkApp {
         self.row_actions(ui, state, b, place, clicked, card.is_none(), actions);
     }
 
+    /// The website's icon, or its first letter.
+    fn paint_tile(&self, ui: &Ui, tile: Rect, b: &Bookmark) {
+        if b.is_note() {
+            widgets::paint_note_tile(ui, tile);
+            return;
+        }
+        let domain = b.domain();
+        let (bg, fg) = theme::domain_colors(&domain);
+        let icon = if self.show_icons { self.icons.borrow_mut().texture(ui.ctx(), &domain) } else { None };
+        match icon {
+            Some(tex) => icons::paint_icon_tile(ui.painter(), tile, &tex),
+            None => widgets::paint_letter_tile(ui, tile, domain.chars().next().unwrap_or('?'), bg, fg),
+        }
+    }
+
     /// What the mouse is doing with a bookmark's row or card. Cards are side by side: there, what is
     /// dropped goes before or after them `sideways`.
     fn row_state(&self, ui: &Ui, rect: Rect, b: &Bookmark, place: Option<&InCollection>, sideways: bool) -> RowState {
@@ -1994,7 +2037,7 @@ impl BookmarkApp {
             };
         let reorder = self.sort == Sort::Custom
             && self.search.trim().is_empty()
-            && !matches!(self.view, View::Links | View::Duplicates | View::Trash);
+            && !matches!(self.view, View::Links | View::Duplicates | View::Trash | View::LookBack);
         let zone = if over && place.is_some() {
             // A collection only has places between its rows.
             Some(
@@ -2569,6 +2612,8 @@ impl BookmarkApp {
             }
             Action::AddNote(folder) => self.write_note(folder),
             Action::Collection(a) => self.apply_to_collection(a),
+            Action::Keep(ids) => self.keep_looked_at(&ids),
+            Action::MoreLookBack => self.more_to_look_back_on(),
             Action::AddBookmark => {
                 let folder_id = match self.view {
                     View::Folder(id) if self.search.trim().is_empty() => Some(id),
@@ -3886,6 +3931,9 @@ impl BookmarkApp {
         self.poll_offline(ctx);
         self.poll_page_words(ctx);
         self.poll_second_copy(ctx);
+        if self.inside.is_none() {
+            self.poll_look_back();
+        }
     }
 }
 
