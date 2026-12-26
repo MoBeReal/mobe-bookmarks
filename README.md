@@ -24,6 +24,7 @@ To build it yourself instead, see [Build and run](#build-and-run).
   there, and why: they share tags, a website or words with what is in it or with its name, or are connected
   to something in it. **+ Add** puts one in; the **×** stops suggesting it there. *Hide* closes the list for
   all collections until you choose *Show*. What you take out of a collection isn't suggested for it again.
+- A collection named after a tag gets everything with that tag suggested, twelve at a time (since 0.18.1).
 - In Look back, a button offers the collection that something seems to belong in.
 - All of this is worked out on your computer: nothing is sent anywhere, and no AI service is used.
 - What is in the protected folder comes up in neither. Inside it, its own collections have suggestions,

@@ -52,9 +52,11 @@ pub fn tags(lib: &Library, url: &str, title: &str) -> Vec<Id> {
 // ---- collections --------------------------------------------------------------------
 
 /// No more than this many for one collection.
-const MAX_FOR_COLLECTION: usize = 12;
+pub const MAX_FOR_COLLECTION: usize = 12;
 /// From this score on, something seems to belong.
 const ENOUGH: f32 = 0.4;
+/// For a tag that the collection is named after: enough, however many things have it.
+const NAMED: f32 = 0.6;
 /// Only the start of a long note counts.
 const NOTE_CHARS: usize = 600;
 
@@ -204,6 +206,15 @@ impl Suggester {
                 // Titles often end with the website's name, which counts already.
                 if n > 1 && !p.sites.keys().any(|s| s.contains(word.as_str())) {
                     p.words.insert(word.clone(), 0.9 * shared(n) * rare(words.get(word)));
+                }
+            }
+            let name = subject_words(&c.name);
+            for tag in &lib.tags {
+                let words = subject_words(&tag.name);
+                let named = !words.is_empty() && words.keys().all(|w| name.contains_key(w));
+                if named || fold(tag.name.trim()) == fold(c.name.trim()) {
+                    let w = p.tags.entry(tag.id).or_default();
+                    *w = w.max(NAMED);
                 }
             }
             // The user's own words for it say most, its name before all.
@@ -382,6 +393,30 @@ mod tests {
         assert_eq!(ids(&db, trip), [7]);
         db.delete_bookmark_forever(3).unwrap();
         assert_eq!(db.load().unwrap().collection(trip).unwrap().declined, [4]);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_collection_named_like_a_tag() {
+        // A tag that a quarter of everything has, and one that a few have.
+        let rows: Vec<(String, String)> =
+            (0..400).map(|i| (format!("Subject{i}"), format!("https://site{i}.example/"))).collect();
+        let tags = |i: usize| -> &[&str] {
+            match i {
+                0..100 => &["Software"],
+                100..105 => &["restaurants"],
+                105 => &["C"],
+                _ => &[],
+            }
+        };
+        let items: Vec<(&str, &str, &str, &[&str])> =
+            rows.iter().enumerate().map(|(i, (t, u))| (t.as_str(), u.as_str(), "", tags(i))).collect();
+        let (mut db, path) = filled("named", &items);
+        for (name, n) in [("Restaurants", 5), ("software", 12), ("Useful software", 12), ("C", 1), ("Garden", 0)] {
+            let c = db.add_collection(name, "", 0, &[]).unwrap();
+            assert_eq!(Suggester::new(&db.load().unwrap()).for_collection(c).len(), n, "{name}");
+        }
         drop(db);
         let _ = std::fs::remove_file(path);
     }
