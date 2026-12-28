@@ -2,6 +2,8 @@
 
 A bookmark manager for Windows, with folders, tags, collections, notes and a reading list. It finds dead links, imports from your browsers, and has an extension that saves pages from Opera, Chrome or Edge.
 
+![MoBe Bookmarks with folders, collections and tags](https://raw.githubusercontent.com/MoBeReal/mobe-bookmarks/main/docs/screenshot.png)
+
 ## Download
 
 Get the latest `MoBeBookmarks-…-windows-x64.zip` from [Releases](https://github.com/MoBeReal/mobe-bookmarks/releases), unzip it and run `mobe-bookmarks.exe`. Keep `mobe-bookmarks-host.exe` in the same folder: the browser extension uses it. Windows may warn about an unknown publisher the first time, because the program isn't digitally signed: choose **More info**, then **Run anyway**.
