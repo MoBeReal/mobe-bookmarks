@@ -613,6 +613,68 @@ fn tidying_up_tags() {
     assert_eq!(with(&b, games), [2, 3, 4]);
 }
 
+/// Where a text is drawn, if it is on screen.
+fn text_at(b: &mut Bench, text: &str) -> Option<Pos2> {
+    fn find(shape: &egui::Shape, text: &str) -> Option<Pos2> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()),
+            egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, text)),
+            _ => None,
+        }
+    }
+    b.time += 0.1;
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 720.0))),
+        time: Some(b.time),
+        ..Default::default()
+    };
+    let app = &mut b.app;
+    let mut out = b.ctx.run_ui(input, |ui| app.draw(ui));
+    out.textures_delta.clear();
+    // Menus are drawn last, over the rest.
+    out.shapes.iter().rev().find_map(|s| find(&s.shape, text))
+}
+
+#[test]
+fn adding_a_tag_from_the_menu_of_one() {
+    let mut b = Bench::new("tag-one", 2);
+    let [has, new] = ["Quokka has", "Quokka new"].map(|n| b.app.db.add_tag(n, 0).unwrap());
+    b.app.db.add_tag_to(&[1], has).unwrap();
+    let ctx = b.ctx.clone();
+    b.app.reload();
+    b.key(Key::N, Modifiers::COMMAND | Modifiers::SHIFT);
+    b.frame(vec![]);
+    b.frame(vec![Event::Text("A thought".into())]);
+    b.key(Key::Enter, Modifiers::COMMAND);
+    let note = b.app.lib.notes[0].id;
+    b.app.db.add_tag_to(&[note], has).unwrap();
+    b.app.reload();
+    b.app.apply(&ctx, Action::Show(View::Tag(has)));
+
+    for id in [1, note] {
+        b.frame(vec![]);
+        b.frame(vec![]);
+        let pos = b.ctx.read_response(egui::Id::unique(("bookmark", id))).unwrap().rect.center();
+        b.frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            let button = egui::PointerButton::Secondary;
+            b.frame(vec![Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }]);
+        }
+        b.frame(vec![]);
+        let menu = text_at(&mut b, "Add tag").expect("in the menu");
+        click(&mut b, menu);
+        b.frame(vec![]);
+        let entry = text_at(&mut b, "Quokka new").unwrap();
+        assert!(entry.x > menu.x, "in the submenu, not in the sidebar");
+        click(&mut b, entry);
+        let tags = |b: &Bench| b.app.lib.bookmark(id).unwrap().tag_ids.clone();
+        assert!(tags(&b).contains(&has) && tags(&b).contains(&new));
+        assert_eq!(b.app.lib.items().filter(|x| x.tag_ids.contains(&new)).count(), 1, "only this one");
+        b.key(Key::Z, Modifiers::COMMAND);
+        assert_eq!(tags(&b), [has]);
+    }
+}
+
 #[test]
 fn saved_searches() {
     let mut b = Bench::new("searches", 60);
