@@ -164,6 +164,7 @@ impl BookmarkApp {
         ui.separator();
         ui.menu_button("Move to", |ui| self.move_to_menu(ui, &[b.id], Some(b.folder_id), actions));
         ui.menu_button("Collections", |ui| self.collections_menu(ui, &[b.id], actions));
+        self.add_tag_menu(ui, b, actions);
         if !self.tags_on(&[b.id]).is_empty() {
             ui.menu_button("Remove tag", |ui| self.untag_menu(ui, &[b.id], actions));
         }
