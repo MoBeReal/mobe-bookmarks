@@ -44,6 +44,12 @@ pub(super) enum CollectionAction {
         drag: Drag,
         at: usize,
     },
+    /// Put the heading at place `from`, with what is below it, before the item at place `at`.
+    MoveColumn {
+        collection: Id,
+        from: usize,
+        at: usize,
+    },
 }
 
 pub(super) struct CollectionForm {
@@ -374,36 +380,53 @@ impl BookmarkApp {
         let g = widgets::truncated(ui, text, theme::semibold(15.0), color, rect.width() - 90.0);
         ui.painter().galley(Pos2::new(rect.left() + 12.0, rect.center().y - g.size().y / 2.0), g, color);
 
+        if over && let Some(payload) = resp.dnd_release_payload::<Drag>() {
+            let at = place.index + usize::from(after);
+            let drag = payload.as_ref().clone();
+            actions.push(Action::Collection(CollectionAction::Arrange { collection: place.id, drag, at }));
+        }
+        let tip = "Remove this heading. What is below it stays.";
+        self.heading_actions(ui, &resp, rect, place.id, place.index, tip, actions);
+    }
+
+    /// The buttons, dragging and the menu of a heading.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn heading_actions(
+        &self,
+        ui: &Ui,
+        resp: &egui::Response,
+        rect: Rect,
+        id: Id,
+        index: usize,
+        remove_tip: &str,
+        actions: &mut Vec<Action>,
+    ) {
         let mut push = |a| actions.push(Action::Collection(a));
-        if drag.is_none() {
+        if !egui::DragAndDrop::has_any_payload(ui.ctx()) {
             let active = resp.contains_pointer() || resp.context_menu_opened();
             let button = |x: f32, icon, tip: &str| {
                 let center = Pos2::new(rect.right() - x, rect.center().y);
                 widgets::row_button(ui, center, resp.id.with(tip), icon, tip, !active)
             };
-            if button(24.0, Icon::Cross, "Remove this heading. What is below it stays.") {
-                push(CollectionAction::RemoveHeading(place.id, place.index));
+            if button(24.0, Icon::Cross, remove_tip) {
+                push(CollectionAction::RemoveHeading(id, index));
             }
             if active && button(56.0, Icon::Pencil, "Edit heading") {
-                push(CollectionAction::EditHeading(place.id, place.index));
+                push(CollectionAction::EditHeading(id, index));
             }
         }
         if resp.drag_started() {
-            resp.dnd_set_drag_payload(Drag::Heading(place.index));
-        }
-        if over && let Some(payload) = resp.dnd_release_payload::<Drag>() {
-            let at = place.index + usize::from(after);
-            push(CollectionAction::Arrange { collection: place.id, drag: payload.as_ref().clone(), at });
+            resp.dnd_set_drag_payload(Drag::Heading(index));
         }
         if resp.double_clicked() {
-            push(CollectionAction::EditHeading(place.id, place.index));
+            push(CollectionAction::EditHeading(id, index));
         }
         resp.context_menu(|ui| {
             if ui.button("Edit heading…").clicked() {
-                push(CollectionAction::EditHeading(place.id, place.index));
+                push(CollectionAction::EditHeading(id, index));
             }
             if ui.button("Remove heading").on_hover_text("What is below it stays").clicked() {
-                push(CollectionAction::RemoveHeading(place.id, place.index));
+                push(CollectionAction::RemoveHeading(id, index));
             }
         });
     }
@@ -493,6 +516,10 @@ impl BookmarkApp {
             }
             CollectionAction::Arrange { collection, drag, at } => {
                 self.set_items(collection, |items| arrange(items, &drag, at));
+                self.label_change("New order".into());
+            }
+            CollectionAction::MoveColumn { collection, from, at } => {
+                self.set_items(collection, |items| super::board_ui::move_column(items, from, at));
                 self.label_change("New order".into());
             }
         }
@@ -645,6 +672,7 @@ impl BookmarkApp {
             }
         });
         if saved {
+            self.scroll_board_end = line == Line::NewHeading(None) && self.shows_board();
             self.notify_done(if is_comment { "Comment saved" } else { "Heading saved" });
         }
         saved

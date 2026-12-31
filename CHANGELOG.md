@@ -2,6 +2,17 @@
 
 What's new in each version.
 
+## 0.20: a board for collections
+
+- **Board view.** In a collection, click the new third button of the list and cards switch. Each heading
+  becomes a column, with what is below it as cards. Drag a card to another column, or up and down in one.
+- Drag a column by its heading to move it, with everything in it. **+  Heading** adds a column at the end.
+- Near an edge, the board scrolls while you drag, so far-away columns can be reached.
+- What comes before the first heading is in a column called *No heading*.
+- Each collection remembers whether it is a board. The others, and your folders, stay as they were.
+- It is the same collection as in the list: the order, headings, comments and exports match, and undo covers
+  every move.
+
 ## 0.19: shorter links, and tags from the menu
 
 - **No more tracking codes in saved links.** Text such as `?utm_source=…`, `?fbclid=…` or YouTube's `?si=…`

@@ -17,6 +17,7 @@ use crate::vault::What;
 use crate::widgets::{self, Icon, NavItem};
 
 mod backup_ui;
+mod board_ui;
 mod browser_ui;
 mod cards_ui;
 mod cleanup_ui;
@@ -543,6 +544,10 @@ pub struct BookmarkApp {
     page_rows: usize,
     /// Show cards with page pictures in place of rows.
     cards: bool,
+    /// Collections shown as a board, with their headings as columns.
+    boards: HashSet<Id>,
+    /// Go to the board's last column: it is new.
+    scroll_board_end: bool,
     /// Where each card of the list is, for the arrow keys (empty when it shows rows).
     card_places: Vec<Rect>,
     pictures: RefCell<cards_ui::PictureCache>,
@@ -652,6 +657,7 @@ impl BookmarkApp {
         let show_icons = db.setting("icons").as_deref() != Some("off");
         let icons = icons::IconCache::new(db.favicons().unwrap_or_default());
         let cards = db.setting("layout").as_deref() == Some("cards");
+        let boards = board_ui::load(&db);
         let show_pictures = db.setting("pictures").as_deref() != Some("off");
         let pictures = RefCell::new(cards_ui::PictureCache::new(crate::pictures::folder(db.path())));
         let lib = db.load().unwrap_or_default();
@@ -680,6 +686,8 @@ impl BookmarkApp {
             scroll_top: false,
             page_rows: 10,
             cards,
+            boards,
+            scroll_board_end: false,
             card_places: Vec::new(),
             pictures,
             show_pictures,
@@ -758,6 +766,7 @@ impl BookmarkApp {
                     change = Change::between(&self.lib, &lib);
                 }
                 self.lib = lib;
+                self.forget_boards();
             }
             Err(e) => self.notify_error(format!("Could not read the database: {e}")),
         }
@@ -1748,8 +1757,13 @@ impl BookmarkApp {
         self.page_rows = ((ui.available_height() / (ROW_HEIGHT + ROW_GAP)) as usize).max(2) - 1;
         self.card_places.clear();
         if let Some(id) = collection {
-            let shown =
-                if self.cards { self.collection_cards(ui, id, actions) } else { self.collection_list(ui, id, actions) };
+            let shown = if self.shows_board() {
+                self.collection_board(ui, id, actions)
+            } else if self.cards {
+                self.collection_cards(ui, id, actions)
+            } else {
+                self.collection_list(ui, id, actions)
+            };
             if shown {
                 return;
             }
@@ -2254,6 +2268,9 @@ impl BookmarkApp {
             (Step::Last, _) => last,
             (Step::Up | Step::PageUp | Step::Left, None) => last,
             (Step::Down | Step::PageDown | Step::Right, None) => 0,
+            (_, Some(i)) if places.is_some() && self.shows_board() => {
+                board_ui::beside(&self.card_places, i, step, height)
+            }
             (Step::Left, Some(i)) if places.is_some() => i.saturating_sub(1),
             (Step::Right, Some(i)) if places.is_some() => (i + 1).min(last),
             (Step::Left | Step::Right, Some(_)) => return,
@@ -2439,6 +2456,7 @@ impl BookmarkApp {
         }
         self.connections_menu(ui, b, actions);
         if self.cards
+            && !self.shows_board()
             && self.show_pictures
             && ui.button("Fetch the picture again").on_hover_text("If the page has a new one").clicked()
         {

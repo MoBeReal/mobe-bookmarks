@@ -167,6 +167,7 @@ pub enum Icon {
     /// The two ways to show a list.
     Rows,
     Cards,
+    Board,
     /// Takes something away without deleting it.
     Cross,
     /// Padlocks, closed and open.
@@ -345,6 +346,12 @@ pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
             for (x, y) in [(-3.6, -3.6), (3.6, -3.6), (-3.6, 3.6), (3.6, 3.6)] {
                 let square = Rect::from_center_size(pt(x, y), Vec2::splat(5.0));
                 p.rect_stroke(square, CornerRadius::same(1), st, StrokeKind::Middle);
+            }
+        }
+        Icon::Board => {
+            for (x, bottom) in [(-5.0, 6.0), (0.0, 1.5), (5.0, 4.0)] {
+                let column = Rect::from_min_max(pt(x - 1.6, -6.0), pt(x + 1.6, bottom));
+                p.rect_stroke(column, CornerRadius::same(1), st, StrokeKind::Middle);
             }
         }
         Icon::Browser => {

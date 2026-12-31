@@ -208,18 +208,22 @@ impl BookmarkApp {
         std::thread::spawn(move || pictures::clean(&dir, urls.iter().map(String::as_str)));
     }
 
-    /// Rows or cards.
+    /// Rows or cards; a collection can also be a board.
     pub(super) fn layout_switch(&mut self, ui: &mut Ui) {
         let c = theme::p();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(68.0, 34.0), Sense::hover());
+        let (collection, board) = (self.shown_collection(), self.shows_board());
+        let width = if collection.is_some() { 100.0 } else { 68.0 };
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::hover());
         ui.painter().rect_filled(rect, CornerRadius::same(8), c.field_bg);
-        for (cards, icon, tip) in
-            [(false, Icon::Rows, "Show as a list"), (true, Icon::Cards, "Show as cards, with page pictures")]
-        {
-            let x = rect.left() + if cards { 50.0 } else { 18.0 };
+        let choices = [
+            (Icon::Rows, "Show as a list", !board && !self.cards),
+            (Icon::Cards, "Show as cards, with page pictures", !board && self.cards),
+            (Icon::Board, "Show as a board: each heading is a column", board),
+        ];
+        for (i, (icon, tip, on)) in choices.into_iter().take(if collection.is_some() { 3 } else { 2 }).enumerate() {
+            let x = rect.left() + 18.0 + 32.0 * i as f32;
             let half = Rect::from_center_size(Pos2::new(x, rect.center().y), Vec2::new(30.0, 28.0));
-            let on = self.cards == cards;
-            let resp = ui.interact(half, egui::Id::unique(("layout", cards)), Sense::click()).on_hover_text(tip);
+            let resp = ui.interact(half, egui::Id::unique(("layout", i)), Sense::click()).on_hover_text(tip);
             if on {
                 ui.painter().rect_filled(half, CornerRadius::same(6), c.accent_bg);
             } else if resp.hovered() {
@@ -227,8 +231,14 @@ impl BookmarkApp {
             }
             widgets::paint_icon(ui.painter(), half.center(), icon, if on { c.accent_text } else { c.text_2 });
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !on {
-                self.cards = cards;
-                let _ = self.db.set_setting("layout", if cards { "cards" } else { "list" });
+                if let Some(id) = collection {
+                    self.set_board(id, i == 2);
+                }
+                // A board is only for that collection; the rest stays as it was.
+                if i < 2 {
+                    self.cards = i == 1;
+                    let _ = self.db.set_setting("layout", if self.cards { "cards" } else { "list" });
+                }
                 // Stay where the user was, if something is selected.
                 self.scroll_to = self.selected.last().copied();
                 self.scroll_top = self.scroll_to.is_none();
@@ -482,7 +492,7 @@ impl BookmarkApp {
     }
 
     /// One line below a note's text on a card.
-    fn note_card_caption(&self, b: &Bookmark) -> String {
+    pub(super) fn note_card_caption(&self, b: &Bookmark) -> String {
         let mut parts = vec![day_label(b.added_at)];
         parts.extend(b.source().map(crate::db::domain_of));
         parts.extend(self.tag_pills(b).into_iter().map(|(name, ..)| name));
@@ -491,7 +501,7 @@ impl BookmarkApp {
     }
 
     /// Badges from left to right, as many as fit.
-    fn paint_pills(&self, ui: &Ui, area: Rect, pills: Vec<(String, Color32, Color32)>) {
+    pub(super) fn paint_pills(&self, ui: &Ui, area: Rect, pills: Vec<(String, Color32, Color32)>) {
         let more = |n: usize| format!("+{n}");
         let mut x = area.left();
         let total = pills.len();
