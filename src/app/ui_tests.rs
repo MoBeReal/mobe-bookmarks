@@ -477,6 +477,66 @@ fn cleaning_up_duplicates_from_the_list() {
 }
 
 #[test]
+fn cleaning_up_links() {
+    let mut b = Bench::new("cleanup", 10);
+    let ctx = b.ctx.clone();
+    let conn = rusqlite::Connection::open(&b.path).unwrap();
+    for (id, url) in [
+        (1, "https://a.example/x?utm_source=n&fbclid=1"),
+        (2, "https://a.example/y?lang=en&utm_source=n"),
+        (3, "https://a.example/z?view=full"),
+        (4, "https://www.youtube.com/watch?v=abc"),
+    ] {
+        conn.execute("UPDATE bookmarks SET url = ?1 WHERE id = ?2", (url, id)).unwrap();
+    }
+    drop(conn);
+    b.app.reload();
+    assert_eq!(b.app.tracked, 2);
+    let url = |b: &Bench, id: Id| b.app.lib.bookmark(id).unwrap().url.clone();
+
+    let clean_up = |b: &mut Bench, everything: bool| {
+        b.app.apply(&ctx, Action::OpenCleanUp);
+        b.frame(vec![]);
+        b.frame(vec![]);
+        let Some(Dialog::CleanUp(st)) = &mut b.app.dialog else { panic!() };
+        if everything {
+            st.tick_rest();
+            b.frame(vec![]);
+        }
+        let Some(Dialog::CleanUp(st)) = &b.app.dialog else { panic!() };
+        let chosen = st.chosen();
+        b.app.dialog = None;
+        b.app.shorten(&chosen);
+        b.frame(vec![]);
+        chosen.len()
+    };
+    // Only tracking codes are ticked to begin with.
+    assert_eq!(clean_up(&mut b, false), 2);
+    assert_eq!((url(&b, 1), url(&b, 2)), ("https://a.example/x".into(), "https://a.example/y?lang=en".into()));
+    assert_eq!((url(&b, 3), b.app.tracked), ("https://a.example/z?view=full".into(), 0));
+    b.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!((url(&b, 1), b.app.tracked), ("https://a.example/x?utm_source=n&fbclid=1".into(), 2));
+
+    // The other list: everything after the "?" goes, tracking codes too. The video keeps what it needs.
+    assert_eq!((clean_up(&mut b, true), b.app.tracked), (2, 1));
+    assert_eq!((url(&b, 2), url(&b, 3)), ("https://a.example/y".into(), "https://a.example/z".into()));
+    assert_eq!(url(&b, 4), "https://www.youtube.com/watch?v=abc");
+
+    // Adding one by hand; putting codes back by hand is allowed.
+    let save = |b: &mut Bench, action: Action, address: &str| {
+        b.app.apply(&ctx, action);
+        let Some(Dialog::Bookmark(mut form)) = b.app.dialog.take() else { panic!() };
+        form.url = address.into();
+        assert!(b.app.save_bookmark(&mut form));
+        b.app.selected[0]
+    };
+    let id = save(&mut b, Action::AddBookmark, "new.example/?gclid=1");
+    assert_eq!(url(&b, id), "https://new.example/");
+    save(&mut b, Action::EditBookmark(id), "https://new.example/?gclid=1");
+    assert_eq!(url(&b, id), "https://new.example/?gclid=1");
+}
+
+#[test]
 fn minimized_windows_keep_their_place() {
     #[derive(Default)]
     struct Store(HashMap<String, String>);

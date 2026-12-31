@@ -28,6 +28,8 @@ impl BookmarkApp {
         };
         let on_off = |on: bool| if on { "on" } else { "off" };
         let mut error = None;
+        // Another dialog to go to.
+        let mut next = None;
         let mut save = |r: rusqlite::Result<()>| {
             if let Err(e) = r {
                 error = Some(format!("Could not save the setting: {e}"));
@@ -73,6 +75,22 @@ impl BookmarkApp {
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(8.0);
+        heading(ui, "Links");
+        if widgets::checkbox(ui, &mut self.clean_links, "Leave out tracking codes when saving links").changed() {
+            save(self.db.set_setting("clean_links", on_off(self.clean_links)));
+        }
+        note(
+            ui,
+            "Such as \u{201C}?utm_source=\u{2026}\u{201D} or \u{201C}?fbclid=\u{2026}\u{201D}. What a page may need, like a video\u{2019}s \
+             number, stays.",
+        );
+        if widgets::ghost_button(ui, "Clean up saved links…").clicked() {
+            next = Some(super::Dialog::CleanUp(Box::new(super::cleanup_ui::CleanUpState::open(self))));
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(8.0);
         heading(ui, "In the background");
         if widgets::checkbox(ui, &mut self.auto_check, "Check links once a week").changed() {
             save(self.db.set_setting("auto_check", on_off(self.auto_check)));
@@ -108,6 +126,10 @@ impl BookmarkApp {
             save(self.db.set_setting("updates", on_off(self.updates.automatic)));
         }
 
+        if let Some(next) = next {
+            self.dialog = Some(next);
+            return true;
+        }
         if let Some(e) = error {
             ui.add_space(6.0);
             ui.label(RichText::new(e).size(13.0).color(c.danger));

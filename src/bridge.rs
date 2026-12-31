@@ -196,6 +196,8 @@ fn info(db: &Db, request: &Value) -> Answer {
         "tag_styles": { "light": style(&theme::LIGHT), "dark": style(&theme::DARK) },
         "last_folder": last_folder,
         "bookmark": bookmark,
+        // The address it would be saved with.
+        "address": db.address_to_save(url),
         "suggested": suggested,
         "collections": collections,
         "note_collections": note_collections,
@@ -263,7 +265,7 @@ fn set_collections(db: &mut Db, request: &Value, id: Id, mut chosen: Vec<Id>) ->
 
 /// Saves a page from the save window: new, or changes to a saved one.
 fn save(db: &mut Db, request: &Value) -> Answer {
-    let url = url_field(request)?;
+    let mut url = url_field(request)?;
     let lib = db.load().map_err(db_err)?;
     let mut folder: Option<Id> = request.get("folder_id").and_then(Value::as_i64);
     if let Some(id) = folder
@@ -282,14 +284,19 @@ fn save(db: &mut Db, request: &Value) -> Answer {
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default();
     let tag_ids = tag_ids(db, &lib, &names)?;
-    let mut title = str_field(request, "title").to_string();
-    if title.is_empty() {
-        title = url.clone();
-    }
     let read_later = request.get("read_later").and_then(Value::as_bool).unwrap_or(false);
     // The bookmark being edited, or the one already saved with this address.
     let existing =
         request.get("id").and_then(Value::as_i64).filter(|id| lib.bookmark(*id).is_some()).or(find(&lib, &url));
+    // A page that is saved already keeps the address it has.
+    url = match existing.and_then(|id| lib.bookmark(id)) {
+        Some(b) if db::url_key(&b.url) == db::url_key(&url) => b.url.clone(),
+        _ => db.address_to_save(&url),
+    };
+    let mut title = str_field(request, "title").to_string();
+    if title.is_empty() {
+        title = url.clone();
+    }
     let read_state = match (read_later, existing.and_then(|id| lib.bookmark(id))) {
         (false, _) => ReadState::None,
         // Keep "already read" if it was.
@@ -335,7 +342,12 @@ fn save_note(db: &mut Db, request: &Value) -> Answer {
         folder_id: None,
         title: String::new(),
         url: String::new(),
-        notes: note_text(quote, text, str_field(request, "page_title"), str_field(request, "page_url")),
+        notes: note_text(
+            quote,
+            text,
+            str_field(request, "page_title"),
+            &db.address_to_save(str_field(request, "page_url")),
+        ),
         read_state: ReadState::None,
         tag_ids: Vec::new(),
     };
@@ -382,6 +394,7 @@ fn quick_save(db: &mut Db, request: &Value) -> Answer {
         }
         return Ok(json!({ "ok": true, "id": b.id, "already": true, "folder": folder_name(&lib, b.folder_id) }));
     }
+    let url = db.address_to_save(&url);
     // The browser doesn't say what a right-clicked link's text was, so the page is asked.
     let mut title = str_field(request, "title").to_string();
     if title.is_empty() {
@@ -432,6 +445,7 @@ fn save_tabs(db: &mut Db, request: &Value) -> Answer {
         let url = str_field(tab, "url");
         if db::is_supported_url(url) && seen.insert(db::url_key(url)) {
             let title = str_field(tab, "title");
+            let url = &db.address_to_save(url);
             pages.push((if title.is_empty() { url } else { title }.to_string(), url.to_string()));
         }
     }
@@ -732,6 +746,31 @@ mod tests {
         assert_eq!(titles("zebra", 1), (3, vec!["More z\u{e9}bra facts".to_string()]));
         assert_eq!(titles("zebra site:b.example", 20).1, ["Zebra facts"]);
         assert_eq!(titles("  ", 20), (0, vec![]));
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn saves_without_tracking_codes() {
+        let (mut db, path) = temp_db("clean");
+        let long = "https://a.example/x?id=1&utm_source=n&fbclid=2";
+        let short = "https://a.example/x?id=1";
+        let first = |db: &Db| db.load().unwrap().bookmarks[0].clone();
+        assert_eq!(handle(&mut db, &json!({"cmd": "info", "url": long}))["address"], short);
+        handle(&mut db, &json!({"cmd": "save", "url": long, "title": "A"}));
+        assert_eq!(first(&db).url, short);
+        assert_eq!(handle(&mut db, &json!({"cmd": "lookup", "url": long}))["saved"], true, "still found from the tab");
+        handle(&mut db, &json!({"cmd": "save_note", "text": "n", "page_url": long, "page_title": "A"}));
+        assert_eq!(db.load().unwrap().notes[0].source(), Some(short));
+        handle(&mut db, &json!({"cmd": "save_tabs", "folder": "F", "tabs": [{"url": "https://b.example/?gclid=1"}]}));
+        assert!(db.load().unwrap().bookmarks.iter().any(|b| b.url == "https://b.example/"));
+
+        // Turned off: new pages keep them, and a saved one keeps the address it has.
+        db.set_setting("clean_links", "off").unwrap();
+        handle(&mut db, &json!({"cmd": "quick_save", "url": "https://c.example/?gclid=1", "title": "C"}));
+        assert!(db.load().unwrap().bookmarks.iter().any(|b| b.url == "https://c.example/?gclid=1"));
+        handle(&mut db, &json!({"cmd": "save", "url": long, "title": "B"}));
+        assert!(db.load().unwrap().bookmarks.iter().any(|b| b.title == "B" && b.url == short));
         drop(db);
         let _ = std::fs::remove_file(path);
     }

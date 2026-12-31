@@ -2,6 +2,19 @@
 
 What's new in each version.
 
+## 0.19: shorter links
+
+- **No more tracking codes in saved links.** Text such as `?utm_source=…`, `?fbclid=…` or YouTube's `?si=…`
+  only tells a website where you came from. It is now left out when you save, from the browser, by hand or by
+  importing. What a page may need, such as a video's number, stays. To turn this off, use *Leave out
+  tracking codes when saving links* in **Settings…**.
+- **Clean up links you already have:** click **Clean up … links** above **All bookmarks**, or **Clean up
+  saved links…** in Settings. You see what goes from each link first.
+- **Other text after a "?"** is on a second list there. Some pages need it, so nothing is ticked until you
+  choose. For one bookmark, right-click it and pick *Remove everything after "?"*.
+- Undo covers all of this. The browser extension still sees a page as saved when its tab has the codes.
+- Finding duplicates ignores many more of these codes than before.
+
 ## 0.18: look back, and suggestions for collections
 
 - **Look back.** Each day, five bookmarks and notes you saved over a month ago come up under **Look back**

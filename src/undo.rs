@@ -518,6 +518,12 @@ mod tests {
                     db.use_new_addresses(i).unwrap();
                 }),
             ),
+            (
+                "shorten",
+                Box::new(move |db| {
+                    db.shorten_addresses(&[(i[0], "https://short.example/".into())]).unwrap();
+                }),
+            ),
             ("link ok", Box::new(move |db| db.mark_links_ok(i).unwrap())),
             (
                 "edit",

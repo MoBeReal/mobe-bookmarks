@@ -19,6 +19,7 @@ use crate::widgets::{self, Icon, NavItem};
 mod backup_ui;
 mod browser_ui;
 mod cards_ui;
+mod cleanup_ui;
 mod collections_ui;
 mod connections_ui;
 mod export_ui;
@@ -296,6 +297,7 @@ enum Dialog {
     Browser(Box<browser_ui::BrowserState>),
     Updates,
     Settings,
+    CleanUp(Box<cleanup_ui::CleanUpState>),
     Rescue(Box<rescue_ui::RescueState>),
     Protected(Box<protected_ui::ProtectedForm>),
 }
@@ -418,6 +420,10 @@ enum Action {
     CheckLinks(Vec<Id>),
     StopCheck,
     UseNewAddress(Vec<Id>),
+    /// Look for saved links with tracking codes or other extras.
+    OpenCleanUp,
+    /// Give these bookmarks a shorter address.
+    Shorten(Vec<(Id, String)>),
     MarkLinksOk(Vec<Id>),
     OpenArchive(Id),
     /// Look for copies of these pages in the Wayback Machine.
@@ -525,6 +531,8 @@ pub struct BookmarkApp {
     list_cache: RefCell<Option<(ListKey, Rc<ListData>)>>,
     /// Sidebar numbers that take a while to count: extra copies, and bookmarks per folder.
     extra_copies: usize,
+    /// Saved links with tracking codes.
+    tracked: usize,
     folder_counts: HashMap<Id, usize>,
     /// The row the keyboard is on, and a row to bring into view.
     cursor: Option<Id>,
@@ -582,6 +590,8 @@ pub struct BookmarkApp {
     /// Website icons (inside a RefCell: rows are drawn through `&self`).
     icons: RefCell<icons::IconCache>,
     show_icons: bool,
+    /// Leave tracking codes out of new addresses.
+    clean_links: bool,
     logo: Option<egui::TextureHandle>,
     updates: update_ui::Updates,
     page_words: searches_ui::PageWords,
@@ -638,6 +648,7 @@ impl BookmarkApp {
         let theme_choice = theme::ThemeChoice::from_key(&db.setting("theme").unwrap_or_default());
         let sort = Sort::from_key(&db.setting("sort").unwrap_or_default());
         let recent = RecentPeriod::from_key(&db.setting("recent").unwrap_or_default());
+        let clean_links = db.cleans_links();
         let show_icons = db.setting("icons").as_deref() != Some("off");
         let icons = icons::IconCache::new(db.favicons().unwrap_or_default());
         let cards = db.setting("layout").as_deref() == Some("cards");
@@ -662,6 +673,7 @@ impl BookmarkApp {
             revision: 0,
             list_cache: RefCell::new(None),
             extra_copies: 0,
+            tracked: 0,
             folder_counts: HashMap::new(),
             cursor: None,
             scroll_to: None,
@@ -705,6 +717,7 @@ impl BookmarkApp {
             applied_theme: None,
             icons,
             show_icons,
+            clean_links,
             logo: load_logo(ctx),
             updates,
             page_words: searches_ui::PageWords { stale: true, ..Default::default() },
@@ -729,6 +742,7 @@ impl BookmarkApp {
     fn count_for_sidebar(&mut self) {
         self.extra_copies = self.lib.duplicate_groups().values().map(|ids| ids.len() - 1).sum();
         self.folder_counts = self.lib.folder_counts();
+        self.tracked = self.lib.bookmarks.iter().filter(|b| crate::cleanurl::clean(&b.url) != b.url).count();
     }
 
     fn reload(&mut self) {
@@ -1589,6 +1603,15 @@ impl BookmarkApp {
                     }
                     ui.add_space(4.0);
                 }
+                if matches!(self.view, View::All | View::Links) && self.search.trim().is_empty() && self.tracked > 0 {
+                    if widgets::ghost_button(ui, &format!("Clean up {}…", links_label(self.tracked)))
+                        .on_hover_text("Take tracking codes, such as ?utm_source=…, off saved links")
+                        .clicked()
+                    {
+                        actions.push(Action::OpenCleanUp);
+                    }
+                    ui.add_space(4.0);
+                }
                 if self.view == View::Links && self.search.trim().is_empty() {
                     egui::ComboBox::from_id_salt("problem_filter")
                         .selected_text(self.problem_filter.label())
@@ -2329,6 +2352,7 @@ impl BookmarkApp {
         if !moved.is_empty() && ui.button(format!("Use new addresses ({})", moved.len())).clicked() {
             actions.push(Action::UseNewAddress(moved));
         }
+        self.shorten_menu(ui, ids, actions);
         let problems: Vec<Id> = ids
             .iter()
             .copied()
@@ -2440,6 +2464,7 @@ impl BookmarkApp {
         {
             actions.push(Action::UseNewAddress(vec![b.id]));
         }
+        self.shorten_menu(ui, &[b.id], actions);
         if matches!(b.link_status, LinkStatus::Broken | LinkStatus::Uncertain) {
             if ui.button("Rescue from the Wayback Machine…").on_hover_text("Look for a copy of the page").clicked() {
                 actions.push(Action::FindCopies(vec![b.id]));
@@ -2790,6 +2815,12 @@ impl BookmarkApp {
                     });
                 }
             }
+            Action::OpenCleanUp => {
+                self.dialog = Some(Dialog::CleanUp(Box::new(cleanup_ui::CleanUpState::open(self))));
+            }
+            Action::Shorten(new) => {
+                self.shorten(&new);
+            }
             Action::MarkLinksOk(ids) => {
                 if self.change(|db| db.mark_links_ok(&ids)).is_some() {
                     self.notify_done(if ids.len() == 1 {
@@ -3046,6 +3077,7 @@ impl BookmarkApp {
             Dialog::Browser(_) => "browser",
             Dialog::Updates => "updates",
             Dialog::Settings => "settings",
+            Dialog::CleanUp(_) => "clean_up",
             Dialog::Rescue(_) => "rescue",
             Dialog::Protected(_) => "protected",
         };
@@ -3074,7 +3106,8 @@ impl BookmarkApp {
                 Dialog::Backups(st) => scrolling(ui, "backups_dialog", |ui| self.backups_dialog(ui, st)),
                 Dialog::Browser(st) => self.browser_dialog(ui, st),
                 Dialog::Updates => self.updates_dialog(ui),
-                Dialog::Settings => self.settings_dialog(ui),
+                Dialog::Settings => scrolling(ui, "settings_dialog", |ui| self.settings_dialog(ui)),
+                Dialog::CleanUp(st) => self.clean_up_dialog(ui, st),
                 Dialog::Rescue(st) => self.rescue_dialog(ui, st),
                 Dialog::Protected(form) => self.protected_dialog(ui, form),
                 Dialog::Merge { target, dragged, name, error, focus_first } => {
@@ -3187,7 +3220,12 @@ impl BookmarkApp {
 
     /// Returns whether it was saved.
     fn save_bookmark(&mut self, f: &mut BookmarkForm) -> bool {
-        let url = db::normalize_url(&f.url);
+        let mut url = db::normalize_url(&f.url);
+        // Codes put back by hand stay: the page may need them after all.
+        let same_page = |b: &Bookmark| db::url_key(&b.url) == db::url_key(&url);
+        if self.clean_links && !f.id.and_then(|id| self.lib.bookmark(id)).is_some_and(same_page) {
+            url = crate::cleanurl::clean(&url);
+        }
         if url.is_empty() {
             f.error = Some("Please enter a web address.".into());
             return false;
@@ -4052,6 +4090,10 @@ fn paint_heading(ui: &Ui, pos: Pos2, text: &str, n: usize) {
 }
 
 /// "1 bookmark" / "12 bookmarks".
+fn links_label(n: usize) -> String {
+    if n == 1 { "1 link".to_string() } else { format!("{n} links") }
+}
+
 fn count_label(n: usize) -> String {
     if n == 1 { "1 bookmark".to_string() } else { format!("{n} bookmarks") }
 }
