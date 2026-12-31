@@ -20,6 +20,7 @@ Needs Rust 1.95 or newer and, on Windows, the Visual Studio C++ Build Tools.
 - `src/vault.rs`, `src/app/protected_ui.rs`: the protected folder: encryption and moving things; its window
 - `src/app/collections_ui.rs`, `src/app/notes_ui.rs`: collections; writing notes
 - `src/app/cards_ui.rs`, `src/pictures.rs`: the card view; fetching and keeping page pictures
+- `src/app/board_ui.rs`: a collection as a board
 - `src/app/connections_ui.rs`: connecting notes and bookmarks
 - `src/app/export_ui.rs`: exporting a collection
 - `src/wayback.rs`, `src/app/rescue_ui.rs`: finding copies of dead pages in the Wayback Machine

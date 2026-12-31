@@ -1119,6 +1119,143 @@ fn dragging_cards_in_a_collection() {
     assert_eq!(b.app.visible_ids(), [2, 3, 1]);
 }
 
+/// Presses the mouse at `from`, moves it to `to` and lets go there.
+fn drag(b: &mut Bench, from: Pos2, to: Pos2) {
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    b.frame(vec![Event::PointerMoved(from)]);
+    b.frame(vec![button(from, true)]);
+    b.frame(vec![Event::PointerMoved(from + Vec2::new(12.0, 12.0))]);
+    b.frame(vec![Event::PointerMoved(to)]);
+    b.frame(vec![]);
+    b.frame(vec![button(to, false)]);
+    b.frame(vec![]);
+    b.frame(vec![]);
+}
+
+#[test]
+fn a_collection_as_a_board() {
+    let mut b = Bench::new("board", 60);
+    let ctx = b.ctx.clone();
+    let c = b.app.db.add_collection("Mine", "", 0, &[]).unwrap();
+    // 0 is a heading: To do (1, 2), Doing (nothing), Done (3).
+    let set = |b: &mut Bench, what: &[i64]| {
+        let mut names = ["To do", "Doing", "Done"].iter().cycle();
+        let item = |n: &i64| match n {
+            0 => db::CollectionItem { bookmark: None, text: names.next().unwrap().to_string() },
+            n => db::CollectionItem { bookmark: Some(*n), text: String::new() },
+        };
+        let items: Vec<_> = what.iter().map(item).collect();
+        b.app.db.set_collection_items(c, &items).unwrap();
+        b.app.reload();
+        b.frame(vec![]);
+        b.frame(vec![]);
+    };
+    let order = |b: &Bench| {
+        let items = &b.app.lib.collection(c).unwrap().items;
+        items.iter().map(|i| i.bookmark.map_or(i.text.clone(), |b| b.to_string())).collect::<Vec<_>>().join(" ")
+    };
+    b.app.apply(&ctx, Action::Show(View::Collection(c)));
+    set(&mut b, &[0, 1, 2, 0, 0, 3]);
+    // The third choice next to the title.
+    let choice = b.ctx.read_response(egui::Id::unique(("layout", 2usize))).unwrap().rect.center();
+    click(&mut b, choice);
+    b.frame(vec![]);
+    assert!(b.app.shows_board() && !b.app.cards);
+    assert!(board_ui::load(&b.app.db).contains(&c), "remembered");
+
+    let card = |b: &Bench, id: Id| b.ctx.read_response(egui::Id::unique(("bookmark", id))).unwrap().rect;
+    let column = |b: &Bench, h: usize| b.ctx.read_response(egui::Id::unique(("column", c, Some(h)))).unwrap().rect;
+    assert!(card(&b, 1).bottom() < card(&b, 2).top() && card(&b, 3).left() > card(&b, 1).right());
+
+    // Into an empty column, above another card, and to the end of a column.
+    let (from, to) = (card(&b, 1).center(), column(&b, 3).center());
+    drag(&mut b, from, to);
+    assert_eq!(order(&b), "To do 2 Doing 1 Done 3");
+    let (from, to) = (card(&b, 2).center(), card(&b, 3).center_top() + Vec2::new(0.0, 4.0));
+    drag(&mut b, from, to);
+    assert_eq!(order(&b), "To do Doing 1 Done 2 3");
+    let (from, to) = (card(&b, 2).center(), column(&b, 1).center());
+    drag(&mut b, from, to);
+    assert_eq!(order(&b), "To do Doing 1 2 Done 3");
+    assert_eq!(b.app.undo.len(), 3);
+    // A heading takes its column along; the list moves only the heading.
+    let (from, to) = (column(&b, 1).left_top() + Vec2::new(30.0, 20.0), column(&b, 0).left_center());
+    drag(&mut b, from, to + Vec2::new(20.0, 0.0));
+    assert_eq!(order(&b), "Doing 1 2 To do Done 3");
+    b.key(Key::Z, Modifiers::COMMAND);
+    assert_eq!(order(&b), "To do Doing 1 2 Done 3");
+
+    // The keyboard goes past the empty column.
+    b.app.selected = vec![2];
+    b.press(Key::ArrowRight);
+    assert_eq!(b.app.selected, [3]);
+    b.press(Key::ArrowLeft);
+    b.press(Key::ArrowDown);
+    assert_eq!(b.app.selected, [2]);
+
+    // Something in the Trash keeps its place; many columns and cards scroll to the selected one.
+    b.app.apply(&ctx, Action::TrashMany(vec![1]));
+    b.frame(vec![]);
+    assert_eq!(b.app.visible_ids(), [2, 3]);
+    let mut many = Vec::new();
+    for column in 0..6 {
+        many.push(0);
+        many.extend((1..=9).map(|n| column * 9 + n + 1));
+    }
+    set(&mut b, &many);
+    assert_eq!(b.app.card_places.len(), 54);
+    b.press(Key::End);
+    for _ in 0..20 {
+        b.frame(vec![]);
+    }
+    let last = card(&b, 55);
+    assert!(last.right() <= 1120.0 && last.bottom() <= 720.0, "{last:?}");
+    // Held near the left edge, something dragged scrolls the board back.
+    let first = |b: &Bench| b.ctx.read_response(egui::Id::unique(("column", c, Some(0usize))));
+    assert!(first(&b).is_none(), "out of view");
+    let at = last.center();
+    b.frame(vec![Event::PointerMoved(at)]);
+    let button = egui::PointerButton::Primary;
+    b.frame(vec![Event::PointerButton { pos: at, button, pressed: true, modifiers: Modifiers::NONE }]);
+    b.frame(vec![Event::PointerMoved(at - Vec2::new(20.0, 0.0))]);
+    let edge = Pos2::new(290.0, 400.0);
+    b.frame(vec![Event::PointerMoved(edge)]);
+    for _ in 0..200 {
+        b.frame(vec![]);
+    }
+    assert!(first(&b).is_some_and(|r| r.rect.left() >= 250.0));
+    b.frame(vec![Event::PointerButton { pos: edge, button, pressed: false, modifiers: Modifiers::NONE }]);
+    assert!(order(&b).starts_with("To do") && order(&b).find(" 55 ").unwrap() < 40, "{}", order(&b));
+
+    // A new heading is the last column, and comes into view.
+    assert!(b.ctx.read_response(egui::Id::unique(("column", c, Some(60usize)))).is_none());
+    b.app.apply(&ctx, Action::Collection(CollectionAction::NewHeading(c, None)));
+    b.frame(vec![]);
+    b.frame(vec![Event::Text("Later".into())]);
+    b.press(Key::Enter);
+    for _ in 0..20 {
+        b.frame(vec![]);
+    }
+    assert!(column(&b, 60).right() <= 1120.0);
+
+    // Searches in it, and other lists, aren't boards. Deleted for good, it is forgotten.
+    b.app.search = "page".into();
+    assert!(!b.app.shows_board());
+    b.app.search.clear();
+    b.app.apply(&ctx, Action::Collection(CollectionAction::Trash(c)));
+    b.app.apply(&ctx, Action::Collection(CollectionAction::Restore(c)));
+    assert!(b.app.boards.contains(&c));
+    b.app.apply(&ctx, Action::Collection(CollectionAction::Trash(c)));
+    b.app.db.delete_collection_forever(c).unwrap();
+    b.app.reload();
+    assert!(b.app.boards.is_empty());
+}
+
 #[test]
 fn connecting_notes_and_bookmarks() {
     let mut b = Bench::new("connections", 20);

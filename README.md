@@ -14,7 +14,7 @@ Get the latest `MoBeBookmarks-…-windows-x64.zip` from [Releases](https://githu
 - **Collections:** pages you put together about a project, a trip or a topic, with headings, notes and comments. Export one as a web page or Markdown.
 - **Notes** that don't need a web address. Notes and bookmarks can be connected to each other.
 - **Reading list**, with offline copies of its pages.
-- **List or cards** with page pictures.
+- **List or cards** with page pictures. A collection can also be a **board**: its headings are columns, and you drag cards between them.
 - **Import** bookmarks from Opera, Chrome, Edge, Brave, Vivaldi, Firefox or an HTML file, and open tabs from Opera (by workspace) and the other Chromium-based browsers.
 - **Short links:** tracking codes such as `?utm_source=…` are left out when you save, and can be cleaned off links you already have.
 - **Link check:** once a week in the background, or whenever you like. Dead pages can be replaced by a copy from the Wayback Machine.
@@ -67,7 +67,7 @@ You can also type `mobe`, a space and your search in the address bar.
 | F2 | Edit selected bookmark |
 | Delete | Move selected bookmarks to the Trash (in a collection: take them out of it) |
 | Up, Down, Page Up, Page Down, Home, End | Move in the list (with Shift: select on the way) |
-| Left, Right | Move among the cards |
+| Left, Right | Move among the cards, or between a board's columns |
 | Down, in the search box | Go to the results |
 | Ctrl+A | Select all bookmarks in the list |
 | Ctrl+Z | Undo the last change |
