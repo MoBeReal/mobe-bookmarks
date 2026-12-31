@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use eframe::egui::{self, RichText, ScrollArea, Ui, Vec2};
 
 use super::{Action, BookmarkApp, label_of, short};
-use crate::db::{Id, Tag};
+use crate::db::{Bookmark, Id, Tag};
 use crate::{theme, widgets};
 
 impl BookmarkApp {
@@ -14,6 +14,21 @@ impl BookmarkApp {
         let marks: Vec<_> = ids.iter().filter_map(|id| self.lib.bookmark(*id)).collect();
         let count = |t: &Tag| marks.iter().filter(|b| b.tag_ids.contains(&t.id)).count();
         self.lib.tags.iter().map(|t| (t, count(t))).filter(|(_, n)| *n > 0).collect()
+    }
+
+    /// "Add tag" in the menu of one bookmark or note, with the tags it doesn't have yet.
+    pub(super) fn add_tag_menu(&self, ui: &mut Ui, b: &Bookmark, actions: &mut Vec<Action>) {
+        let missing: Vec<&Tag> = self.lib.tags.iter().filter(|t| !b.tag_ids.contains(&t.id)).collect();
+        if missing.is_empty() {
+            return;
+        }
+        ui.menu_button("Add tag", |ui| {
+            for t in missing {
+                if ui.button(&t.name).clicked() {
+                    actions.push(Action::TagMany(vec![b.id], t.id));
+                }
+            }
+        });
     }
 
     /// The entries of a "Remove tag" menu.
