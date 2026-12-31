@@ -5,6 +5,7 @@ pub mod app;
 pub mod backups;
 pub mod bridge;
 pub mod browsers;
+pub mod cleanurl;
 pub mod db;
 pub mod export;
 pub mod favicons;

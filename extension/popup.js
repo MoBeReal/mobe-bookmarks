@@ -129,7 +129,7 @@ function fill() {
   }
 
   $("title").value = existing ? existing.title : tab.title || "";
-  $("url").textContent = existing ? existing.url : tab.url;
+  $("url").textContent = existing ? existing.url : info.address || tab.url;
   $("url").title = $("url").textContent;
 
   const select = $("folder");

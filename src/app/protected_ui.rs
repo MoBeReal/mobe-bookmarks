@@ -225,6 +225,7 @@ impl BookmarkApp {
                 // Settings may have changed since.
                 v.app.theme_choice = self.theme_choice;
                 v.app.show_icons = self.show_icons;
+                v.app.clean_links = self.clean_links;
                 v.app.applied_dark = None;
                 self.selected.clear();
             }

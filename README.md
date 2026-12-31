@@ -16,6 +16,7 @@ Get the latest `MoBeBookmarks-…-windows-x64.zip` from [Releases](https://githu
 - **Reading list**, with offline copies of its pages.
 - **List or cards** with page pictures.
 - **Import** bookmarks from Opera, Chrome, Edge, Brave, Vivaldi, Firefox or an HTML file, and open tabs from Opera (by workspace) and the other Chromium-based browsers.
+- **Short links:** tracking codes such as `?utm_source=…` are left out when you save, and can be cleaned off links you already have.
 - **Link check:** once a week in the background, or whenever you like. Dead pages can be replaced by a copy from the Wayback Machine.
 - **Look back:** a few older bookmarks each day, to keep, file or delete.
 - **Protected folder:** encrypted, and opened with a PIN. If you lose both the PIN and the recovery code, nobody can open it.

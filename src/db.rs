@@ -152,7 +152,10 @@ impl Bookmark {
 
     /// Whether `url` is this bookmark's page, now or before it was switched to an archived copy.
     pub fn is_page(&self, url: &str) -> bool {
-        self.url == url || self.original_url.as_deref() == Some(url)
+        // The same page with and without tracking codes, too: cleaning up an address keeps its offline copy.
+        self.url == url
+            || self.original_url.as_deref() == Some(url)
+            || crate::cleanurl::clean(&self.url) == crate::cleanurl::clean(url)
     }
 }
 
@@ -1084,14 +1087,55 @@ impl Db {
 
     /// For moved links: replaces the saved address with the new one. Returns how many changed.
     pub fn use_new_addresses(&mut self, ids: &[Id]) -> rusqlite::Result<usize> {
+        let clean = self.cleans_links();
         let tx = self.conn.transaction()?;
         let mut n = 0;
         for id in ids {
+            let new: Option<String> = tx
+                .query_row("SELECT final_url FROM bookmarks WHERE id = ?1 AND link_status = 2", [id], |r| r.get(0))
+                .optional()?
+                .flatten();
+            let Some(new) = new else { continue };
+            let new = if clean { crate::cleanurl::clean(&new) } else { new };
             n += tx.execute(
-                "UPDATE bookmarks SET url = final_url, final_url = NULL, link_status = 1, check_detail = 'Address updated',
+                "UPDATE bookmarks SET url = ?2, final_url = NULL, link_status = 1, check_detail = 'Address updated',
                      original_url = NULL
-                 WHERE id = ?1 AND link_status = 2 AND final_url IS NOT NULL",
-                [id],
+                 WHERE id = ?1",
+                params![id, new],
+            )?;
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    /// Whether tracking codes are left out of the addresses that get saved.
+    pub fn cleans_links(&self) -> bool {
+        self.setting("clean_links").as_deref() != Some("off")
+    }
+
+    /// The address to save for a page: without tracking codes, unless that is turned off.
+    pub fn address_to_save(&self, url: &str) -> String {
+        if self.cleans_links() { crate::cleanurl::clean(url) } else { url.to_string() }
+    }
+
+    /// Shortens saved addresses. Without only tracking codes it is the same page, so what the
+    /// link check said still counts; otherwise the link has to be checked again.
+    pub fn shorten_addresses(&mut self, new: &[(Id, String)]) -> rusqlite::Result<usize> {
+        let tx = self.conn.transaction()?;
+        let mut n = 0;
+        for (id, url) in new {
+            let old: Option<String> =
+                tx.query_row("SELECT url FROM bookmarks WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+            let Some(old) = old.filter(|old| old != url) else { continue };
+            let other_page = crate::cleanurl::clean(&old) != crate::cleanurl::clean(url);
+            n += tx.execute(
+                "UPDATE bookmarks SET url = ?1,
+                     link_status = CASE WHEN ?2 THEN 0 ELSE link_status END,
+                     check_detail = CASE WHEN ?2 THEN NULL ELSE check_detail END,
+                     final_url = CASE WHEN ?2 THEN NULL ELSE final_url END,
+                     last_checked = CASE WHEN ?2 THEN NULL ELSE last_checked END
+                 WHERE id = ?3",
+                params![url, other_page, id],
             )?;
         }
         tx.commit()?;
@@ -1607,8 +1651,10 @@ impl Db {
     /// Folders with the same name at the same level are merged rather than duplicated, so
     /// importing the same browser twice only adds what is new.
     pub fn import(&mut self, roots: &[&Root], opts: &ImportOptions) -> rusqlite::Result<ImportReport> {
+        let clean = self.cleans_links();
         let tx = self.conn.transaction()?;
         let mut ctx = ImportCtx {
+            clean,
             keys: HashSet::new(),
             undated: 0,
             tags: HashMap::new(),
@@ -1810,6 +1856,8 @@ pub struct ImportReport {
 }
 
 struct ImportCtx {
+    /// Leave out tracking codes.
+    clean: bool,
     tag_colors: HashMap<String, usize>,
     /// Next custom-order position in each folder, so imports keep the browser's order.
     positions: HashMap<Option<Id>, i64>,
@@ -1886,6 +1934,8 @@ fn import_nodes(tx: &Transaction, nodes: &[Node], folder: Option<Id>, ctx: &mut 
                     ctx.report.duplicates += 1;
                     continue;
                 }
+                let cleaned = if ctx.clean { crate::cleanurl::clean(url) } else { url.to_string() };
+                let url = cleaned.as_str();
                 let title = if link.title.trim().is_empty() { domain_of(url) } else { link.title.trim().to_string() };
                 ctx.report.notes += usize::from(link.is_note);
                 let position = match ctx.positions.get_mut(&folder) {
@@ -1961,9 +2011,10 @@ pub fn note_key(title: &str, text: &str) -> String {
 }
 
 /// A normalized form of a link used to spot duplicates: ignores http vs https, "www.",
-/// letter case in the host, a trailing slash, the #fragment and common tracking parameters.
+/// letter case in the host, a trailing slash, the #fragment and tracking codes.
 pub fn url_key(url: &str) -> String {
-    let url = url.trim();
+    let url = crate::cleanurl::clean(url.trim());
+    let url = url.as_str();
     let (scheme, rest) = match url.split_once("://") {
         Some((s, r)) => (s.to_ascii_lowercase(), r),
         None => ("https".to_string(), url),
@@ -1988,18 +2039,7 @@ pub fn url_key(url: &str) -> String {
         }
     }
     let path = path.trim_end_matches('/');
-    let query: Vec<&str> = query
-        .map(|q| {
-            q.split('&')
-                .filter(|p| {
-                    let name = p.split('=').next().unwrap_or("").to_ascii_lowercase();
-                    !p.is_empty()
-                        && !name.starts_with("utm_")
-                        && !matches!(name.as_str(), "fbclid" | "gclid" | "msclkid" | "mc_cid" | "mc_eid" | "igshid")
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let query: Vec<&str> = query.unwrap_or("").split('&').filter(|p| !p.is_empty()).collect();
     if query.is_empty() {
         format!("{scheme}://{host}{path}")
     } else {
@@ -2367,7 +2407,7 @@ mod tests {
             name: "Bookmarks bar".into(),
             children: vec![
                 link("crates (again)", "http://www.crates.io", &[]),
-                link("New one", "https://new.example/", &["Rust", "fresh"]),
+                link("New one", "https://new.example/?utm_source=x", &["Rust", "fresh"]),
                 link("Bookmarklet", "javascript:alert(1)", &[]),
                 Node::Folder {
                     name: "Empty after dedupe".into(),
@@ -2383,6 +2423,7 @@ mod tests {
         assert_eq!((r.added, r.duplicates, r.unsupported), (2, 2, 1));
         let lib = db.load().unwrap();
         assert_eq!(lib.bookmarks.len(), before.bookmarks.len() + 2);
+        assert!(lib.bookmarks.iter().any(|b| b.url == "https://new.example/"), "without tracking codes");
         assert!(lib.folders.iter().all(|f| f.name != "Empty after dedupe"));
         assert_eq!(
             lib.folder_path(lib.folders.iter().find(|f| f.name == "Kept").unwrap().id),
@@ -2395,6 +2436,36 @@ mod tests {
         let r2 = db.import(&[&root], &opts).unwrap();
         assert_eq!((r2.added, r2.folders_created), (0, 0));
         assert_eq!(db.load().unwrap().folders.len(), lib.folders.len());
+    }
+
+    #[test]
+    fn shortening_addresses() {
+        let mut db = temp_db("shorten");
+        let id = db.load().unwrap().bookmarks[0].id;
+        let set = |db: &Db, url: &str| {
+            db.conn
+                .execute(
+                    "UPDATE bookmarks SET url = ?1, link_status = 1, last_checked = 5 WHERE id = ?2",
+                    params![url, id],
+                )
+                .unwrap();
+        };
+        let now = |db: &Db| {
+            let b = db.load().unwrap().bookmark(id).unwrap().clone();
+            (b.url, b.link_status, b.last_checked)
+        };
+        let page = "https://a.example/x".to_string();
+        set(&db, "https://a.example/x?utm_source=n");
+        assert_eq!(db.shorten_addresses(&[(id, page.clone())]).unwrap(), 1);
+        assert_eq!(now(&db), (page.clone(), LinkStatus::Ok, Some(5)), "the same page: the check still counts");
+        assert_eq!(db.shorten_addresses(&[(id, page.clone())]).unwrap(), 0);
+        set(&db, "https://a.example/x?lang=en");
+        db.shorten_addresses(&[(id, page.clone())]).unwrap();
+        assert_eq!(now(&db), (page, LinkStatus::Unchecked, None));
+
+        assert_eq!(db.address_to_save("https://a.example/?fbclid=1"), "https://a.example/");
+        db.set_setting("clean_links", "off").unwrap();
+        assert_eq!(db.address_to_save("https://a.example/?fbclid=1"), "https://a.example/?fbclid=1");
     }
 
     #[test]

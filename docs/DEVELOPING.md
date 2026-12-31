@@ -35,6 +35,7 @@ Needs Rust 1.95 or newer and, on Windows, the Visual Studio C++ Build Tools.
 - `src/db.rs`: SQLite storage, data model, import and duplicate detection
 - `src/importer.rs`: finds browsers and reads Chromium, Firefox and HTML bookmark formats
 - `src/sessions.rs`: reads open tabs from Chromium/Opera session files
+- `src/cleanurl.rs`, `src/app/cleanup_ui.rs`: leaving tracking codes out of links; cleaning up saved ones
 - `src/linkcheck.rs`: checks links in background threads
 - `src/backups.rs`, `src/export.rs`: automatic backups; HTML, JSON and Markdown export
 - `src/favicons.rs`, `src/app/icons.rs`: fetching, storing and drawing website icons
