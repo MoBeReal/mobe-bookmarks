@@ -2,7 +2,7 @@
 
 What's new in each version.
 
-## 0.19: shorter links
+## 0.19: shorter links, and tags from the menu
 
 - **No more tracking codes in saved links.** Text such as `?utm_source=…`, `?fbclid=…` or YouTube's `?si=…`
   only tells a website where you came from. It is now left out when you save, from the browser, by hand or by
@@ -14,6 +14,7 @@ What's new in each version.
   choose. For one bookmark, right-click it and pick *Remove everything after "?"*.
 - Undo covers all of this. The browser extension still sees a page as saved when its tab has the codes.
 - Finding duplicates ignores many more of these codes than before.
+- **Add tag** is now in the right-click menu of a single bookmark or note too, not only of several.
 
 ## 0.18: look back, and suggestions for collections
 
