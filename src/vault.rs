@@ -641,7 +641,8 @@ mod tests {
         let backup = path.with_extension("backup");
         let _ = std::fs::remove_file(&backup);
         db.backup_to(&backup).unwrap();
-        for word in ["Zebra", "Yak", "Walrus", "walrus", "Narwhal", "Ocelot", "ocelot", "Quokka"] {
+        // Whole names: three letters turn up in encrypted data by chance.
+        for word in ["Zebra", "Yak folder", "Walrus", "walrus", "Narwhal", "Ocelot", "ocelot", "Quokka"] {
             assert!(!holds(&path, word) && !holds(&backup, word), "{word}");
         }
         assert!(holds(&path, "Stays"));
